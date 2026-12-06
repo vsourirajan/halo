@@ -23,6 +23,7 @@ from halo.checkpoint.atomic import atomic_torch_save
 from halo.checkpoint.format import PREFETCH_PENDING_PREFIX, prefetch_pending_filename
 from halo.checkpoint.parallel.reading import consensus_read
 from halo.diagnostics.phase_timers import Phase
+from halo.env import uses_prefetch_submit_first
 from halo.environments.rollout_config import resolve_reasoning_end_token_id
 from halo.environments.rollouts.episode_loop import RolloutResult
 from halo.environments.rollouts.ray_actors import RolloutManager, ray_init_kwargs
@@ -117,6 +118,7 @@ class AsyncRolloutMixin:
             )
 
         self._prefetch_thread = None
+        self._prefetch_submits_first = uses_prefetch_submit_first()
         self._reset_prefetch_queues()
         self._prefetch_stop_event: threading.Event | None = None
 
@@ -134,11 +136,11 @@ class AsyncRolloutMixin:
         self._rollout_generation_started = False
 
     def _reset_prefetch_queues(self) -> None:
-        """Queues for the next worker. At most ``prefetch_depth`` rounds are submitted and unconsumed, so no put on
-        either waits while the worker lives."""
-        depth = self.async_config.prefetch_depth
-        self._prefetch_queue = queue.Queue(maxsize=depth)
-        self._prefetch_input_queue = queue.Queue(maxsize=depth)
+        """Queues for the next worker. At most ``prefetch_depth`` rounds are submitted and unconsumed, one more while a
+        step that submits first waits, so no put on either waits while the worker lives."""
+        capacity = self.async_config.prefetch_depth + int(self._prefetch_submits_first)
+        self._prefetch_queue = queue.Queue(maxsize=capacity)
+        self._prefetch_input_queue = queue.Queue(maxsize=capacity)
 
     def _install_adapter_sync(self) -> None:
         """Refuses on every rank a config or model whose adapters the engine cannot serve, else arms the adapter sync."""
@@ -457,7 +459,7 @@ class AsyncRolloutMixin:
     def _put_prefetch_output(
         self, item: tuple[int, list[RolloutResult] | None], stop: threading.Event, outputs: queue.Queue
     ):
-        """Only shutdown abandons an item. At most ``prefetch_depth`` are unconsumed, so a full queue raises instead of
+        """Only shutdown abandons an item. The queue holds every round in flight, so a full queue raises instead of
         waiting, since a wait on the worker's event loop would freeze every other round's collection."""
         if stop.is_set():
             logger.warning(f"Prefetch stopping; abandoning delivery of a {item[0]}-prompt rollout batch (shutdown)")
@@ -466,21 +468,25 @@ class AsyncRolloutMixin:
             outputs.put_nowait(item)
         except queue.Full:
             logger.error(
-                f"Prefetch output queue full delivering a {item[0]}-prompt round: more rounds in flight than "
-                f"prefetch_depth={self.async_config.prefetch_depth}"
+                f"Prefetch output queue full delivering a {item[0]}-prompt round: more rounds in flight than its "
+                f"{outputs.maxsize} slots (prefetch_depth={self.async_config.prefetch_depth})"
             )
             raise
 
-    def _acquire_prefetched_round(self) -> list[RolloutResult] | None:
+    def _acquire_prefetched_round(self, prompts: list[str], contexts: list[dict | None]) -> list[RolloutResult] | None:
         """The oldest round once ``prefetch_depth`` are in flight, else ``None``: a cold step collects its own prompts
         and submits them too, deepening the pipeline. A round delivered as a failure is popped and the step collects
-        its own."""
-        depth = self.async_config.prefetch_depth
-        if self._prefetch_inflight < depth:
+        its own. Under ``HALO_PREFETCH_SUBMIT_FIRST`` this step's round is submitted before the wait, after the step's
+        sync as before, so the engines start it while the oldest round's longest episodes finish."""
+        warm = self._prefetch_inflight >= self.async_config.prefetch_depth
+        if self._prefetch_submits_first:
+            self._submit_for_prefetch(prompts, contexts)
+        if not warm:
             self._prefetch_misses += 1
             return None
+        inflight = self._prefetch_inflight
         results = self._try_get_prefetched_results()
-        if results is None and self._prefetch_inflight == depth:
+        if results is None and self._prefetch_inflight == inflight:
             results = self._wait_for_inflight_prefetch()
         return results
 

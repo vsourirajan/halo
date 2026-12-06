@@ -420,8 +420,8 @@ def record_prefetch_acquisitions(trainer) -> list[bool]:
     acquired: list[bool] = []
     acquire = trainer._acquire_prefetched_round
 
-    def recording():
-        results = acquire()
+    def recording(prompts, contexts):
+        results = acquire(prompts, contexts)
         acquired.append(results is not None)
         return results
 

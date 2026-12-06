@@ -270,7 +270,7 @@ class DistributedAsyncEnvironmentalGRPOTrainer(
         with profiling_context(self, "rollout_acquire"), self._phase_timers.span(Phase.ROLLOUT, "host"):
             rollout_results = None
             if prefetches:
-                rollout_results = self._acquire_prefetched_round()
+                rollout_results = self._acquire_prefetched_round(expanded_prompts, expanded_contexts)
 
             # A wedged prefetch is fenced before the synchronous fallback: peers that hit are already
             # waiting here, and a full fallback round can outlast DIST_NCCL_TIMEOUT_MINUTES.
@@ -282,7 +282,7 @@ class DistributedAsyncEnvironmentalGRPOTrainer(
 
         # Popped prefetch_depth steps later, that many steps stale (the IS ratio corrects it); a cold round
         # rolls out twice.
-        if prefetches:
+        if prefetches and not self._prefetch_submits_first:
             self._submit_for_prefetch(expanded_prompts, expanded_contexts)
 
         # Every TP/ETP group rank tokenizes the leader's rollouts (a follower passes ``None``), or the in-forward
