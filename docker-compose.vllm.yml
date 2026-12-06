@@ -36,6 +36,10 @@ services:
       # Keep the socket transport off Docker's bridge and per-container veth pairs.
       - NCCL_SOCKET_IFNAME=${NCCL_SOCKET_IFNAME:-^docker,veth}
       - HF_TOKEN=${HF_TOKEN:-}
+      # Halo's runtime patches (docker/vllm/runtime_patches) ahead of the image's own path, whose sitecustomize they
+      # run first, so the prebuilt image needs no rebuild.
+      - PYTHONPATH=/opt/halo_runtime_patches:/opt/vllm_patches:/opt/nccl_compat
+      - HALO_VLLM_LAYERWISE_IN_PLACE
     deploy:
       resources:
         reservations:
@@ -86,6 +90,7 @@ services:
       - ${HF_HOME:-~/.cache/huggingface}:/root/.cache/huggingface
       # The chat templates the recipes pin, at the path their headers name for VLLM_CHAT_TEMPLATE.
       - ./jinja-templates:/jinja-templates:ro
+      - ./docker/vllm/runtime_patches:/opt/halo_runtime_patches:ro
       # Same path as the trainer's: a checkpoint the server boots from, or an adapter version the trainer publishes
       # (rollout_adapter_dir), is one path on both sides.
       - ${HALO_SCRATCH:?set HALO_SCRATCH to a large host volume (findmnt / df -h)}:${HALO_SCRATCH}
