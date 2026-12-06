@@ -123,6 +123,11 @@ def weight_sync_gather_ahead() -> int:
     return env_non_negative_int("HALO_WEIGHT_SYNC_GATHER_AHEAD", 1)
 
 
+def weight_sync_dense_gather_mb() -> int:
+    """MiB of sharded dense parameters the RL weight sync gathers in one all-gather; ``0`` gathers each alone."""
+    return env_non_negative_int("HALO_WEIGHT_SYNC_DENSE_GATHER_MB", 256)
+
+
 def uses_prefetch_submit_first() -> bool:
     """Whether a prefetching environmental-GRPO step submits its round before it waits on the oldest one."""
     return env_flag("HALO_PREFETCH_SUBMIT_FIRST", True)
