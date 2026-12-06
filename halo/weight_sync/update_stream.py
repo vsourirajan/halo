@@ -3,7 +3,7 @@ buffer and the open, send and close of an update, over the engine steps a subcla
 
 import logging
 from abc import ABC, abstractmethod
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 
 import torch
 
@@ -32,12 +32,15 @@ class UpdateStream(ABC):
         """Quiesce the engine(s) and open their update; a failure leaves nothing paused and the sync replayable."""
 
     @abstractmethod
-    def _broadcast_chunk(self, chunk: list[tuple[str, torch.Tensor]], final: bool) -> None:
-        """Declare and broadcast one chunk, returning once the engine(s) have it; ``final`` marks the last."""
+    def _broadcast_chunk(self, chunk: list[tuple[str, torch.Tensor]], final: bool) -> Callable[[], None] | None:
+        """Declare and broadcast one chunk; ``final`` marks the last. ``None`` once the engine(s) have it, else the wait
+        for its landing, which runs before the next chunk is declared and before the close. Only a chunk after one that
+        landed may return a wait, as its failure then leaves the engine unusable, which a replay never repairs."""
 
     @abstractmethod
     def _finish_engine_update(self, tail: list[tuple[str, torch.Tensor]]) -> None:
-        """Send ``tail`` (possibly empty) as the final chunk and end the update's session."""
+        """Await the last chunk's landing, send ``tail`` (possibly empty) as the final chunk and end the update's
+        session."""
 
     @abstractmethod
     def _mark_unusable(self) -> None:
@@ -134,6 +137,8 @@ class UpdateStream(ABC):
         # Non-zero means the engine is partly rewritten.
         self._chunks_sent = 0
         self._snapshot_event: torch.cuda.Event | None = None
+        # The wait for the last chunk's landing, which the next declare or the close runs first.
+        self._landing: Callable[[], None] | None = None
 
     def _open_update(self) -> None:
         if self._update_open:
@@ -146,17 +151,24 @@ class UpdateStream(ABC):
         self._update_open = True
 
     def _transmit_chunk(self, chunk: list[tuple[str, torch.Tensor]], final: bool = False) -> None:
-        """Put one chunk on the wire, counting it and disowning the engine when it fails mid-update."""
+        """Put one chunk on the wire, counting it and disowning the engine when it, or the landing of the chunk before
+        it, fails mid-update."""
         if not chunk:
             return
         try:
-            self._broadcast_chunk(chunk, final)
+            self._await_landing()
+            self._landing = self._broadcast_chunk(chunk, final)
         except BaseException:
             # Marked before the close's finally would resume the engine.
             if self._chunks_sent:
                 self._mark_unusable()
             raise
         self._chunks_sent += 1
+
+    def _await_landing(self) -> None:
+        landing, self._landing = self._landing, None
+        if landing is not None:
+            landing()
 
     def _close_update(self, tail: list[tuple[str, torch.Tensor]]) -> None:
         """Send the final chunk, close the update and resume, whatever the tail does. ``_chunks_sent`` stays, so a

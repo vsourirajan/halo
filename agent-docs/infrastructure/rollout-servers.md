@@ -99,6 +99,13 @@ pinned host memory instead crosses PCIe twice before the NIC sees it: 19–24 GB
 staged on the device (8× B300 nodes over EFA; the vLLM rate measured on vLLM 0.26.0, the SGLang rate
 measured on SGLang 0.5.17).
 
+On vLLM a chunk after the first goes out without the trainer waiting for the engine's reply, which it reads before
+declaring the next chunk or closing the update (`OVERLAPS_CHUNK_LANDING`): the trainer gathers chunk k+1 while the
+engine loads chunk k, and the engine still holds one declare at a time. A rejection read that late leaves the engine
+paused, as any mid-stream failure does, and an abort logs it; the first chunk is awaited at once, so its failure stays
+replayable. A vLLM `single_group` overlaps the same way: the trainer gathers the next chunk once the broadcast is done
+and reads every server's reply before the next declare. SGLang waits on every chunk.
+
 The sync's expert gather delivers each layer to the forwarding rank alone, over the EP group's ring
 (`gather_cat_to_rank`: SUM-reduced byte windows, bit exact, one window on every other rank), so no other rank
 assembles a layer. A ring reduce moves about as many bytes per link as an all-gather; the gain is the absent assembly
