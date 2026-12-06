@@ -151,6 +151,8 @@ class MoEFamilySpec:
     lazy_decodes_mxfp4: bool = False
     supports_fp32_non_ep_params: bool = True
     supports_routing_replay: bool = True
+    # Why ``routing_replay: rollout`` cannot replay the family: no engine returns its routing.
+    rollout_routing_replay_refusal: str | None = None
     supports_gradient_checkpointing: bool = True
     # Why expert TP computes another function for the family: it sums the partial outputs of an expert's
     # intermediate-axis shards after the combine, which holds only while the expert is linear past its activation.
@@ -246,8 +248,10 @@ GEMMA4 = MoEFamilySpec(
     expert_layout=ExpertLayout(key_prefix=""),
     # Documented to fail at the first dispatch (agent-docs/models/gemma4.md); refused at load instead.
     supports_fp32_non_ep_params=False,
-    # The sibling router passes only pre-weighted (indices, weights), with nothing to re-derive.
-    supports_routing_replay=False,
+    rollout_routing_replay_refusal=(
+        "neither pinned engine captures Gemma 4's routing (its config carries no num_experts_per_tok); "
+        "routing_replay: recompute replays the trainer's own"
+    ),
 )
 # The remote-code revisions spell the expert container ``routed_experts`` and the shared expert in the singular.
 GLM4 = MoEFamilySpec(

@@ -130,6 +130,18 @@ def _completion_window(parts: Sequence[torch.Tensor], width: int) -> torch.Tenso
     return torch.stack([F.pad(part, (0, 0) * (part.dim() - 1) + (0, width - part.size(0))) for part in parts])
 
 
+def renormalize_over_support(logps: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+    """``logps`` ``[..., 1 + K]`` of ``targets`` (the sampled token, then the ``K`` support ids, below 0 unused) as the
+    policy renormalized over each position's support: every column less the log of the support's mass. A position
+    with no support id keeps its full-vocabulary log-probs."""
+    support = targets[..., 1:] >= 0
+    has_support = support.any(dim=-1, keepdim=True)
+    # A row without support reduces over zeros: logsumexp over all -inf has a NaN gradient that where() keeps.
+    kept = torch.where(has_support, logps[..., 1:].masked_fill(~support, -torch.inf), torch.zeros_like(logps[..., 1:]))
+    log_mass = torch.logsumexp(kept, dim=-1, keepdim=True)
+    return logps - torch.where(has_support, log_mass, torch.zeros_like(log_mass))
+
+
 def rows_forward_densely(model, batch_size: int) -> bool:
     """Mandatory under FA4 (exact RoPE positions and rank-uniform collective counts) and where attention reads row
     indices (:func:`attention_reads_row_positions`); at ``batch_size == 1`` a padded row otherwise costs its rank's
@@ -194,6 +206,9 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
     # Set by :meth:`_scoring_with_candidates`: the ``[rows, completion_width, K]`` candidate ids the next scoring call
     # also scores, so its log-probs come back ``[rows, completion_width, 1 + K]`` with the sampled token first.
     _armed_candidate_ids: torch.Tensor | None = None
+    # Set by :meth:`_scoring_over_support`: the ``[rows, completion_width, K]`` ids of the sampler's kept set the next
+    # scoring call renormalizes the policy over.
+    _armed_support_ids: torch.Tensor | None = None
 
     @contextmanager
     def _scoring_with_completion_term(self, term: CompletionTerm) -> Iterator[None]:
@@ -295,18 +310,44 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
         finally:
             self._armed_candidate_ids = None
 
+    @contextmanager
+    def _scoring_over_support(self, support_ids: torch.Tensor | None) -> Iterator[None]:
+        """The block's chunked scoring forwards return the policy renormalized over ``support_ids`` (ids below 0 are
+        unused slots); ``None`` arms nothing. Under armed candidates too they must be these same ids."""
+        self._armed_support_ids = support_ids
+        try:
+            yield
+        finally:
+            self._armed_support_ids = None
+
     def _scored_targets(self, completion_ids: torch.Tensor, rows: slice) -> torch.Tensor:
-        """``completion_ids`` ``[b, T]``, or ``[b, T, 1 + K]`` with the armed candidates of ``rows`` after them."""
+        """``completion_ids`` ``[b, T]``, or ``[b, T, 1 + K]`` with the armed candidates (or support) of ``rows`` after
+        them."""
         candidates = self._armed_candidate_ids
-        if candidates is None:
+        support = self._armed_support_ids
+        if candidates is not None and support is not None and candidates is not support:
+            raise RuntimeError(
+                "Score centering and the sampler-cut replay armed different ids: under the replay the candidates are "
+                "the kept set, so arm the support ids as the candidates."
+            )
+        extra = candidates if candidates is not None else support
+        if extra is None:
             return completion_ids
-        candidates = candidates[rows]
-        if candidates.shape[:2] != completion_ids.shape:
+        extra = extra[rows]
+        if extra.shape[:2] != completion_ids.shape:
             raise ValueError(
-                f"The candidate ids are {tuple(candidates.shape)} for completions {tuple(completion_ids.shape)}: "
+                f"The candidate ids are {tuple(extra.shape)} for completions {tuple(completion_ids.shape)}: "
                 "the rollout's candidates do not line up with its completion tokens."
             )
-        return torch.cat([completion_ids.unsqueeze(-1), candidates.to(completion_ids.dtype)], dim=-1)
+        return torch.cat([completion_ids.unsqueeze(-1), extra.to(completion_ids.dtype)], dim=-1)
+
+    def _scored_logps(self, logps: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        """The head's log-probs of ``targets`` renormalized over the armed support, with the support's own columns
+        dropped unless score centering armed them as its candidates."""
+        if self._armed_support_ids is None:
+            return logps
+        logps = renormalize_over_support(logps, targets)
+        return logps if self._armed_candidate_ids is not None else logps[..., 0]
 
     def _chunked_completion_logps(
         self, model, input_ids, attention_mask, logits_to_keep, batch_size=None, compute_entropy=False
@@ -367,7 +408,7 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
                 hidden = self._backbone_hidden_state(unwrapped_model, ids, mask, logits_to_keep)  # (b, ltk, H)
                 inputs = head.head_inputs(hidden)
                 logps, entropies = head.logprobs(inputs, targets, self.temperature, compute_entropy)
-                all_logps.append(logps)
+                all_logps.append(self._scored_logps(logps, targets))
                 all_entropies.append(entropies)
                 if term is not None:
                     term_values.append(_completion_term_rows(term, head, inputs, rows, None))
@@ -380,6 +421,7 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
             row_targets = torch.cat([row_ids[:width] for row_ids, width in zip(targets, widths, strict=True)])
             inputs = head.head_inputs(hidden)
             logps, entropies = head.logprobs(inputs, row_targets, self.temperature, compute_entropy)
+            logps = self._scored_logps(logps, row_targets)
             all_logps.append(_completion_window(logps.split(widths), logits_to_keep))
             all_entropies.append(
                 _completion_window(entropies.split(widths), logits_to_keep) if compute_entropy else None
@@ -403,6 +445,7 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
         completion_ids = self._scored_targets(input_ids[:, -logits_to_keep:], slice(None))
         targets = torch.cat([row_ids[:width] for row_ids, width in zip(completion_ids, widths, strict=True)])
         logps, entropies = head.logprobs(head.head_inputs(hidden), targets, self.temperature, compute_entropy)
+        logps = self._scored_logps(logps, targets)
         return (
             _completion_window(logps.split(widths), logits_to_keep),
             _completion_window(entropies.split(widths), logits_to_keep) if compute_entropy else None,

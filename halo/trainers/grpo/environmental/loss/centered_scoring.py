@@ -10,6 +10,7 @@ from halo.configs.grpo import ScoreCenteringConfig
 from halo.trainers.grpo.environmental.environmental_rules import reject_unsupported_score_centering_loss
 from halo.trainers.grpo.objective.logratio import SAMPLER_CERTAIN_LOGPROB
 from halo.trainers.grpo.objective.loss_inputs import IS_SAMPLING_LOGPS_KEY
+from halo.trainers.grpo.objective.sampling_mask import SUPPORT_IDS_KEY
 from halo.trainers.grpo.objective.score_centering import (
     TOPK_IDS_KEY,
     TOPK_LOGPS_KEY,
@@ -20,6 +21,12 @@ from halo.trainers.metrics.token_metrics import effective_loss_mask
 from halo.trainers.metrics.world_metrics import WorldMetrics
 
 _METRIC_PREFIX = "score_centering"
+
+
+def centering_candidate_ids(batch: Mapping) -> torch.Tensor:
+    """The candidates the loss forward centers over: under the sampler-cut replay the kept set, the same tensor the
+    replay arms as its support, else the engine's top-K."""
+    return batch[SUPPORT_IDS_KEY] if SUPPORT_IDS_KEY in batch else batch[TOPK_IDS_KEY]
 
 
 class ScoreCenteringMixin:
@@ -92,7 +99,7 @@ class ScoreCenteringMixin:
                     f"Score centering found no {key!r} in the loss batch: the rollout did not carry the sampler's "
                     "candidates to the loss forward."
                 )
-        with self._scoring_with_candidates(batch[TOPK_IDS_KEY]):
+        with self._scoring_with_candidates(centering_candidate_ids(batch)):
             scored = super()._get_per_token_logps_and_entropies(
                 model, input_ids, attention_mask, logits_to_keep, *args, **kwargs
             )
@@ -109,7 +116,7 @@ class ScoreCenteringMixin:
         config = self._score_centering
         lp_y, lp_head = logps[..., 0], logps[..., 1:]
         sampler_y = batch[IS_SAMPLING_LOGPS_KEY].to(lp_y.dtype)
-        head_mask = batch[TOPK_IDS_KEY] >= 0
+        head_mask = centering_candidate_ids(batch) >= 0
         # A token the sampler emitted with probability 1 made no sampling choice, and one without candidates has no
         # head to center on; both train on their plain score.
         active = torch.isfinite(sampler_y) & (sampler_y < SAMPLER_CERTAIN_LOGPROB) & head_mask.any(-1)

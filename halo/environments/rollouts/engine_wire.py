@@ -6,7 +6,7 @@ from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import replace
 from typing import Any
 
-from halo.environments.episodes.candidate_logprobs import parse_sglang_candidates
+from halo.environments.episodes.candidate_logprobs import parse_sglang_candidates, parse_vllm_candidates
 from halo.environments.rollout_config import (
     SGLANG_BACKEND,
     VLLM_BACKEND,
@@ -132,9 +132,11 @@ def turn_from_chat_completion(data: dict[str, Any], config: RolloutConfig) -> Tu
         )
     candidates = None
     if config.capture_candidate_logprobs and token_ids is not None:
-        # SGLang only: a construction refusal keeps vLLM, which would return none here, off the knob.
-        candidates = parse_sglang_candidates(
-            choice.get("meta_info") or {}, len(token_ids), config.capture_candidate_logprobs
+        k = config.capture_candidate_logprobs
+        candidates = (
+            parse_vllm_candidates(choice.get("flat_top_logprobs"), len(token_ids), k)
+            if config.backend == VLLM_BACKEND
+            else parse_sglang_candidates(choice.get("meta_info") or {}, len(token_ids), k)
         )
     routing_mask = None
     if config.capture_routed_experts:
@@ -275,10 +277,11 @@ def capture_request_fields(config: RolloutConfig) -> dict[str, Any]:
             # SGLang's OpenAI `logprobs` drops the id; its meta_info keeps it, and prompt ids come back on the choice.
             fields["return_meta_info"] = True
             fields["return_prompt_token_ids"] = True
-            if config.capture_candidate_logprobs:
-                # The candidates ride flat base64 arrays in meta_info instead of one JSON object per token.
-                fields["top_logprobs"] = config.capture_candidate_logprobs
-                fields["return_flat_raw_output_top_logprobs"] = True
+        if config.capture_candidate_logprobs:
+            # The candidates ride flat base64 arrays instead of one JSON object per token: in SGLang's meta_info, and
+            # on the choice under the toolkit vLLM image's patch.
+            fields["top_logprobs"] = config.capture_candidate_logprobs
+            fields["return_flat_top_logprobs" if is_vllm else "return_flat_raw_output_top_logprobs"] = True
     if config.capture_routed_experts and not is_vllm:
         # A per-request opt-in. start_len stays 0 so rows cover the full sequence, as build_rollout_routing expects.
         fields["return_routed_experts"] = True

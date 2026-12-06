@@ -45,6 +45,7 @@ from halo.trainers.grpo.objective.loss_inputs import (
     narrow_loss_masks,
     record_token_mass,
 )
+from halo.trainers.grpo.objective.sampling_mask import SUPPORT_IDS_KEY, support_ids, support_stats
 from halo.trainers.grpo.objective.score_centering import TOPK_IDS_KEY, TOPK_LOGPS_KEY
 from halo.trainers.grpo.rounds.microbatch_plan import MicrobatchPlan
 from halo.trainers.metrics.token_metrics import effective_loss_mask
@@ -61,6 +62,8 @@ EMPTY_ROLLOUT_STEP_LIMIT = 2
 ZERO_GRADIENT_ROUND_KEY = "sampling/zero_gradient_round"
 # 1 on a round whose importance weights came from the loss forward, 0 on one a no-grad pass weighed.
 IS_WEIGHTS_FROM_LOSS_FORWARD_KEY = "sampling/is_weights_from_loss_forward"
+# Past this share of kept-set positions whose sampler mass misses 1, the engine is not returning the processed cut.
+SUPPORT_MASS_OFF_LIMIT = 0.5
 
 
 @dataclasses.dataclass(frozen=True)
@@ -98,6 +101,7 @@ class StepRows:
     logits_to_keep: int
     topk_ids: torch.Tensor | None = None
     topk_logps: torch.Tensor | None = None
+    support_ids: torch.Tensor | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -202,6 +206,8 @@ class StepBatchMixin:
             rollout_results, turns_per_traj, num_dummy_rows, self.async_config.train_on_sampled_tokens
         )
         step = self._stack_rows(rows, device)
+        if step.support_ids is not None:
+            self._record_support(step)
         rollout_routing = self._assemble_rollout_routing(rows, step, mode)
         # Config- and mode-gated, so every rank agrees the bin count or none does.
         plan = (
@@ -261,6 +267,8 @@ class StepBatchMixin:
             # Row-first, so TRL's shuffle and slice and the packed slot view move them with the completion positions.
             result[TOPK_IDS_KEY], result[TOPK_LOGPS_KEY] = step.topk_ids, step.topk_logps
             result[IS_SAMPLING_LOGPS_KEY] = step.sampling_logps
+        if step.support_ids is not None:
+            result[SUPPORT_IDS_KEY] = step.support_ids
         if scores.captured_routing is not None:
             rollout_routing = self._rollout_routing = scores.captured_routing
         if rollout_routing is not None:
@@ -280,10 +288,10 @@ class StepBatchMixin:
         return rows, [len(turn_rows) for turn_rows in per_trajectory]
 
     def _record_rows_without_candidates(self, rows: list[TurnRow]) -> None:
-        """Under ``score_centering_top_k`` a host row that trains any token needs the candidates the engine was asked
-        for, aligned with its sampled tokens: one scored without them would train on another objective than its
+        """Under captured candidates (score centering, the sampler-cut replay) a host row that trains any token needs
+        them aligned with its sampled tokens: one scored without them would train on another objective than its
         neighbours, so it is recorded on the fence."""
-        k = self.async_config.score_centering_top_k
+        k = self.async_config.candidate_logprobs_width()
         if not k:
             return
         lacking = sum(
@@ -293,10 +301,28 @@ class StepBatchMixin:
         )
         if lacking:
             self._batch_errors.record(
-                f"score_centering_top_k={k} but {lacking} of {len(rows)} training rows carry no candidate log-probs "
+                f"{k} candidate log-probs per token are captured but {lacking} of {len(rows)} training rows carry none "
                 f"aligned with their sampled tokens: a turn whose reply returned none, or a trajectory re-tokenized "
                 f"from its render because its rollout returned no token ids."
             )
+
+    def _record_support(self, step: StepRows) -> None:
+        """COLLECTIVE (the fence). Logs the kept set the replay renormalizes over, and fences a batch whose kept sets
+        mostly miss a sampler mass of 1: the engine's candidates are then not its processed cut."""
+        stats = support_stats(step.support_ids, step.topk_logps, step.completion_ids, step.tool_mask)
+        world = self._world_metrics
+        world.fraction("sampling_mask/kept_size_mean", stats.kept, stats.positions)
+        world.fraction("sampling_mask/sampler_kept_mass_mean", stats.sampler_mass, stats.positions)
+        world.fraction("sampling_mask/sampled_outside_frac", stats.sampled_outside, stats.positions)
+        world.fraction("sampling_mask/sampler_mass_off_frac", stats.mass_off, stats.positions)
+        positions, off = int(stats.positions), int(stats.mass_off)
+        if positions and off > SUPPORT_MASS_OFF_LIMIT * positions:
+            self._batch_errors.record(
+                f"sampling_mask_replay='rollout': at {off} of {positions} trained positions the engine's kept candidates "
+                f"do not sum to a sampler mass of 1, so they are not the renormalized cut the tokens were sampled from. "
+                f"Serve vLLM with --logprobs-mode processed_logprobs from the toolkit's image."
+            )
+        self._batch_errors.reject()
 
     def _pad_rows_across_ranks(
         self, rows: list[TurnRow], engine_logps: list[torch.Tensor | None] | None, device: torch.device
@@ -330,7 +356,7 @@ class StepBatchMixin:
         tool_mask = pad([row.loss_mask for row in rows], padding_value=0, padding_side="right")
         real = pad([torch.ones_like(row.loss_mask) for row in rows], padding_value=0, padding_side="right")
         completion_mask = real & tool_mask.any(dim=1, keepdim=True)
-        k = self.async_config.score_centering_top_k
+        k = self.async_config.candidate_logprobs_width() or None
         sampling_logps = has_sampling = None
         if self._is_correction or k is not None:
             # A turn missing sampling log-probs keeps ratio ≡ 1 for that row alone: has_sampling masks its zeros.
@@ -345,9 +371,11 @@ class StepBatchMixin:
                 padding_side="right",
             )
             has_sampling = torch.tensor([row.sampling_logps is not None for row in rows], device=device)
-        topk_ids = topk_logps = None
+        topk_ids = topk_logps = support = None
         if k is not None:
             topk_ids, topk_logps = _stack_candidates(rows, completion_ids.size(1), k, device)
+            if self.async_config.sampling_mask_replay == "rollout":
+                support = support_ids(topk_ids, topk_logps)
         return StepRows(
             prompt_ids=prompt_ids,
             completion_ids=completion_ids,
@@ -362,6 +390,7 @@ class StepBatchMixin:
             logits_to_keep=completion_ids.size(1),
             topk_ids=topk_ids,
             topk_logps=topk_logps,
+            support_ids=support,
         )
 
     def _score_step(
@@ -391,6 +420,7 @@ class StepBatchMixin:
                 mode,
                 order,
                 plan,
+                support=step.support_ids,
             )
         ratio, logps_diff, corrected_mask, traj_row_ids = self._apply_is_correction(
             recompute_logps, step, rows, engine_logps, fused=fused
@@ -400,7 +430,12 @@ class StepBatchMixin:
             ratio, forced_zero = self._zero_forced_closes(ratio, step)
         with self._phase_timers.span(Phase.NO_GRAD_REF):
             ref_logps = self._compute_ref_logps(
-                step.prompt_completion_ids, step.attention_mask, step.logits_to_keep, order, plan
+                step.prompt_completion_ids,
+                step.attention_mask,
+                step.logits_to_keep,
+                order,
+                plan,
+                support=step.support_ids,
             )
         kl_clamped = None
         if ref_logps is not None and recompute_logps is not None:
@@ -430,6 +465,8 @@ class StepBatchMixin:
         mode: str,
         order: torch.Tensor | None = None,
         plan: MicrobatchPlan | None = None,
+        *,
+        support: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor | None, RolloutRouting | None]:
         """The log-probs in batch order and, under R2, the ragged routing the pass captured. Under R3 each scoring call
         replays the engine's routing of its own rows. The gate is config- and mode-derived, so the forward and its EP
@@ -440,6 +477,7 @@ class StepBatchMixin:
             ids, mask = prompt_completion_ids, attention_mask
             if order is not None:
                 ids, mask = ids[order], mask[order]
+                support = None if support is None else support[order]
             # Capture is scoped to this call: the ref-logps forward that follows is a different policy. The scorer
             # takes the spans read here, as it reads the same mask whole when no plan splits it into bins.
             read_spans = (
@@ -466,7 +504,9 @@ class StepBatchMixin:
                     if self._routing_injector is not None and mode == "train" and not self._rollout_routing_replay
                     else None
                 )
-                recompute_logps = self._scored_rows(self.model, ids, mask, logits_to_keep, order, plan, replay)
+                recompute_logps = self._scored_rows(
+                    self.model, ids, mask, logits_to_keep, order, plan, replay, support=support
+                )
             if captured:
                 captured_routing = captured[0]
         return recompute_logps, captured_routing
@@ -478,13 +518,18 @@ class StepBatchMixin:
         logits_to_keep: int,
         order: torch.Tensor | None = None,
         plan: MicrobatchPlan | None = None,
+        *,
+        support: torch.Tensor | None = None,
     ) -> torch.Tensor | None:
         if self.beta == 0.0:
             return None
         if order is not None:
             prompt_completion_ids, attention_mask = prompt_completion_ids[order], attention_mask[order]
+            support = None if support is None else support[order]
         with self._reference_policy() as model:
-            return self._scored_rows(model, prompt_completion_ids, attention_mask, logits_to_keep, order, plan)
+            return self._scored_rows(
+                model, prompt_completion_ids, attention_mask, logits_to_keep, order, plan, support=support
+            )
 
     def _scored_rows(
         self,
@@ -495,14 +540,22 @@ class StepBatchMixin:
         order: torch.Tensor | None,
         plan: MicrobatchPlan | None = None,
         replay: RowsReplay | None = None,
+        *,
+        support: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """``model``'s per-token log-probs of rows already taken in ``order``, put back in batch order. Under a ``plan``
         one scoring call per bin runs, an empty bin an inert row, and the rows no bin holds score 0. Under a ``replay``
-        the calls are one micro-batch of rows each, so the padded routing a call arms is never wider than that."""
-        if plan is None and replay is None:
-            logps, _, _ = self._get_per_token_logps_and_entropies(
-                model, input_ids, attention_mask, logits_to_keep, compute_entropy=False
+        the calls are one micro-batch of rows each, so the padded routing a call arms is never wider than that.
+        ``support``, in the same row order, is the kept set each row's policy is renormalized over."""
+        if plan is not None and support is not None:
+            raise RuntimeError(
+                "The sampler-cut replay scores no packed round: its kept sets are not laid out into the round's bins."
             )
+        if plan is None and replay is None:
+            with self._scoring_over_support(support):
+                logps, _, _ = self._get_per_token_logps_and_entropies(
+                    model, input_ids, attention_mask, logits_to_keep, compute_entropy=False
+                )
             return logps if order is None else logps[torch.argsort(order)]
         bin_context = None if replay is None else functools.partial(self._replaying_forwards, replay)
         if plan is not None:
@@ -511,7 +564,10 @@ class StepBatchMixin:
         scored = []
         for start in range(0, input_ids.size(0), chunk):
             rows = slice(start, start + chunk)
-            with bin_context(rows, attention_mask[rows]):
+            with (
+                bin_context(rows, attention_mask[rows]),
+                self._scoring_over_support(None if support is None else support[rows]),
+            ):
                 logps, _, _ = self._get_per_token_logps_and_entropies(
                     model, input_ids[rows], attention_mask[rows], logits_to_keep, compute_entropy=False
                 )

@@ -1,5 +1,5 @@
-"""SGLang's candidate log-probs per generated token, as the two arrays score centering trains on, parsed from its flat
-base64 arrays."""
+"""The rollout engine's candidate log-probs per generated token, as the two arrays score centering and the sampler-cut
+replay train on, parsed from SGLang's or the toolkit vLLM image's flat base64 arrays."""
 
 import base64
 import math
@@ -52,4 +52,32 @@ def parse_sglang_candidates(meta_info: dict[str, Any], tokens: int, k: int) -> C
     out.ids[prefix:, :kept] = ids.reshape(rows, width)[:, :kept]
     out.logps[prefix:, :kept] = logps.reshape(rows, width)[:, :kept]
     out.logps[out.logps < _ZERO_PROBABILITY_BELOW] = NO_CANDIDATE_LOGP
+    return out
+
+
+def parse_vllm_candidates(flat: Any, tokens: int, k: int) -> CandidateLogprobs | None:
+    """From a chat choice's ``flat_top_logprobs`` under ``return_flat_top_logprobs`` (the toolkit image's patch):
+    ``{"ids", "logprobs"}`` base64 little-endian int32 and float32 ``shape`` ``[tokens, width]``, cut at ``k`` or padded
+    to it. ``None`` when absent, malformed, or not covering ``tokens`` positions."""
+    if not isinstance(flat, dict) or not isinstance(flat.get("ids"), str) or not isinstance(flat.get("logprobs"), str):
+        return None
+    shape = flat.get("shape")
+    if not (isinstance(shape, list) and len(shape) == 2 and shape[0] == tokens):
+        return None
+    width = int(shape[1])
+    ids = np.frombuffer(base64.b64decode(flat["ids"]), dtype="<i4")
+    logps = np.frombuffer(base64.b64decode(flat["logprobs"]), dtype="<f4")
+    if ids.size != tokens * width or logps.size != tokens * width:
+        return None
+    out = CandidateLogprobs(
+        np.full((tokens, k), NO_CANDIDATE_ID, dtype=np.int32),
+        np.full((tokens, k), NO_CANDIDATE_LOGP, dtype=np.float32),
+    )
+    kept = min(k, width)
+    out.ids[:, :kept] = ids.reshape(tokens, width)[:, :kept]
+    out.logps[:, :kept] = logps.reshape(tokens, width)[:, :kept]
+    # vLLM's processed log-probs carry -inf at every token the sampler's cut removed: no id is left on such a slot.
+    removed = out.logps < _ZERO_PROBABILITY_BELOW
+    out.logps[removed] = NO_CANDIDATE_LOGP
+    out.ids[removed] = NO_CANDIDATE_ID
     return out

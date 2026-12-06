@@ -417,9 +417,10 @@ def _verify_server_flags_on_rank0(
             )
         if candidates is False:
             refusals.append(
-                f"score_centering_top_k={needs.candidate_logprobs} needs {needs.candidate_logprobs} candidate "
-                f"log-probs per generated token, and a one-token probe did not get them back (refused, malformed, or "
-                f"not the sampled token's distribution). {client_cls.IMAGE_REMEDY}"
+                f"the run reads {needs.candidate_logprobs} candidate log-probs per generated token (score centering or "
+                f"the sampler-cut replay), and a one-token probe did not get them back (refused, malformed, or not the "
+                f"sampled token's distribution; vLLM also needs --max-logprobs {needs.candidate_logprobs} or more). "
+                f"{client_cls.IMAGE_REMEDY}"
             )
         if refusals:
             raise ValueError(f"Rollout server {url} cannot serve this run: " + " ".join(refusals))
@@ -669,9 +670,15 @@ def _verify_turn_deadline_on_rank0(
 
 
 def _verify_probed_sampler(
-    url: str, temperature: float, cuts: list[str], temperature_applied: bool | None, nucleus_renormalized: bool | None
+    url: str,
+    temperature: float,
+    cuts: list[str],
+    temperature_applied: bool | None,
+    nucleus_renormalized: bool | None,
+    replays_cut: bool = False,
 ) -> None:
-    """``cuts`` are the sampler cuts a sequence-summing consumer reads, empty where none does."""
+    """``cuts`` are the sampler cuts a sequence-summing consumer reads, empty where none does. Under ``replays_cut``
+    the trainer renormalizes over the cut too, so the reference must be renormalized rather than must not be."""
     if temperature != 1.0:
         if temperature_applied is None:
             logger.warning(
@@ -686,6 +693,19 @@ def _verify_probed_sampler(
                 f"`--logprobs-mode processed_logprobs` (the compose recipe sets it), or leave "
                 f"SGLANG_RETURN_ORIGINAL_LOGPROB unset on SGLang, or sample at temperature 1.0."
             )
+    if replays_cut:
+        if nucleus_renormalized is None:
+            logger.warning(
+                f"Rollout server {url}: could not verify that its logprobs are renormalized over the sampler's cut, "
+                f"which sampling_mask_replay reads as the truncated distribution the trainer renormalizes over."
+            )
+        elif not nucleus_renormalized:
+            raise ValueError(
+                f"Rollout server {url} reports logprobs from before the sampler's cut, while sampling_mask_replay "
+                f"renormalizes the trainer over the cut: the IS ratio would divide a truncated log-prob by an uncut "
+                f"one. Serve vLLM with `--logprobs-mode processed_logprobs`, or set sampling_mask_replay: none."
+            )
+        return
     if not cuts:
         return
     if nucleus_renormalized is None:
@@ -715,6 +735,7 @@ def _verify_sampler_logprob_reference_on_rank0(
     min_p: float,
     repetition_penalty: float,
     sequence_ratio_active: bool,
+    replays_cut: bool = False,
 ) -> None:
     if sequence_ratio_active and repetition_penalty != 1.0:
         raise ValueError(
@@ -734,13 +755,13 @@ def _verify_sampler_logprob_reference_on_rank0(
         )
         if on and sequence_ratio_active
     ]
-    if temperature == 1.0 and not cuts:
+    if temperature == 1.0 and not cuts and not replays_cut:
         return
     # Each probe request moves one knob from the identity sampler, so every other filter goes out off.
     probe = partial(probe_sampler_logprob_semantics, **SAMPLER_FILTERS_OFF)
     readings = _probe_servers(client_cls, urls, probe, (None, None), "probe the sampler-logprob semantics of")
     for url, semantics in zip(urls, readings, strict=True):
-        _verify_probed_sampler(url, temperature, cuts, *semantics)
+        _verify_probed_sampler(url, temperature, cuts, *semantics, replays_cut=replays_cut)
 
 
 def _probe_prompt_logprobs(client: WeightSyncClientBase, token_ids: list[int]) -> tuple[float, float, int]:
@@ -910,10 +931,11 @@ def verify_sampler_logprob_reference(
     sequence_ratio_active: bool,
     backend: str,
     connection_timeout: float,
+    replays_cut: bool = False,
 ) -> None:
     """COLLECTIVE. Raw logprobs tilt every weight to π^T / π^1 while the ratio reads ≈ 1. A reference renormalized over
     a sampler cut lifts every uncertain position, which a sequence-summing consumer reads as drift; so does a
-    ``repetition_penalty`` other than 1."""
+    ``repetition_penalty`` other than 1. Under ``replays_cut`` the reference must be the renormalized one."""
     _on_rank0(
         _verify_sampler_logprob_reference_on_rank0,
         backend,
@@ -925,6 +947,7 @@ def verify_sampler_logprob_reference(
         min_p,
         repetition_penalty,
         sequence_ratio_active,
+        replays_cut,
     )
 
 

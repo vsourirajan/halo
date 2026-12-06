@@ -103,6 +103,7 @@ from halo.runtime.collectives import barrier, combine_across_ranks
 from halo.runtime.consensus import rank0_verdict
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.grpo.environmental.environmental_rules import (
+    reject_unsupported_sampling_mask_replay,
     reject_unsupported_score_centering,
     reject_whole_trajectory_render_of_rewritten_view,
 )
@@ -222,7 +223,7 @@ def server_requirements(async_config: AsyncRolloutConfig, environment, model) ->
         reasoning_consumers=tuple(name for name, on in consumers if on),
         sampled_token_ids=async_config.train_on_sampled_tokens,
         weight_precision=async_config.rollout_weight_precision,
-        candidate_logprobs=async_config.score_centering_top_k or 0,
+        candidate_logprobs=async_config.candidate_logprobs_width(),
         pushes_base=pushes_base(model, adapter_sync=async_config.rollout_adapter_sync),
         model_types=config_model_types(model.config),
         patches=frozenset(required_patches[t] for t in config_model_types(model.config) if t in required_patches),
@@ -384,6 +385,7 @@ def main():
     # The trainer refuses the same configs at construction; checked here, before the model load and the server
     # preflights.
     reject_unsupported_score_centering(async_config)
+    reject_unsupported_sampling_mask_replay(async_config)
 
     # A throwaway env for the startup checks, built before any load so an unknown environment_type or a refused
     # environment_kwargs fails here.
@@ -502,6 +504,7 @@ def main():
         min_p=async_config.rollout_min_p,
         repetition_penalty=async_config.rollout_repetition_penalty,
         sequence_ratio_active=async_config.build_isr_mask_config().sums_sequence_logratio,
+        replays_cut=async_config.sampling_mask_replay == "rollout",
         backend=async_config.rollout_backend,
         connection_timeout=async_config.rollout_connection_timeout,
     )

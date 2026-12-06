@@ -316,25 +316,23 @@ def reject_unsupported_engine_reference(client_cls, async_config, is_correction:
 
 
 def reject_unsupported_score_centering(async_config) -> None:
-    """Score centering reads the candidates SGLang returns beside each sampled token as the plain sampler's full
-    distribution, through the chunked head, and owns the token's importance weight."""
+    """Score centering reads the candidates the engine returns beside each sampled token as the sampler's whole
+    distribution, through the chunked head, and owns the token's importance weight. Under the sampler-cut replay the
+    candidates are the kept set, the whole of the truncated distribution, so a cut sampler is admitted there."""
     top_k = async_config.score_centering_top_k
     if top_k is None:
         return
     reasons = []
-    if async_config.rollout_backend != SGLANG_BACKEND:
-        reasons.append(
-            f"rollout_backend: {async_config.rollout_backend!r} (vLLM returns each candidate as one JSON object "
-            "through a single API-server process, which throttles rollout throughput as K grows; serve the rollouts "
-            "with SGLang)"
-        )
     if not async_config.train_on_sampled_tokens:
         reasons.append("train_on_sampled_tokens: false (the candidates align with the sampled token ids)")
     sources = async_config.rollout_field_sources()
     plain = {sources[name]: value for name, value in IDENTITY_SAMPLER.items() if name != "temperature"}
     moved = {name: current for name, value in plain.items() if (current := getattr(async_config, name)) != value}
-    if moved:
-        reasons.append(f"a filtered sampler {moved} (the candidates' log-probs are the unfiltered distribution's)")
+    if moved and async_config.sampling_mask_replay != "rollout":
+        reasons.append(
+            f"a filtered sampler {moved} (the candidates' log-probs are the unfiltered distribution's; set "
+            "sampling_mask_replay: rollout to center over the cut)"
+        )
     if not async_config.use_chunked_grpo_logprobs:
         reasons.append("use_chunked_grpo_logprobs: false (only the chunked head scores the candidates)")
     if async_config.loss_forward_importance_weights:
@@ -345,6 +343,29 @@ def reject_unsupported_score_centering(async_config) -> None:
         reasons.append("isr_engine_reference (its mask log-ratio comes from an engine re-score score centering skips)")
     if reasons:
         raise ValueError(f"score_centering_top_k={top_k} is not supported with: {'; '.join(reasons)}.")
+
+
+def reject_unsupported_sampling_mask_replay(async_config) -> None:
+    """The replay reads the cut off vLLM's processed candidates, which only a vLLM server reports as the renormalized
+    cut, and replays it in every chunked scoring pass over per-row (not packed) rounds."""
+    if async_config.sampling_mask_replay == "none":
+        return
+    reasons = []
+    if async_config.rollout_backend != VLLM_BACKEND:
+        reasons.append(
+            f"rollout_backend: {async_config.rollout_backend!r} (its sampling log-probs come before the cut, so its "
+            "candidates do not show which tokens it removed)"
+        )
+    if not async_config.train_on_sampled_tokens:
+        reasons.append("train_on_sampled_tokens: false (the kept sets align with the sampled token ids)")
+    if not async_config.use_chunked_grpo_logprobs:
+        reasons.append("use_chunked_grpo_logprobs: false (only the chunked head scores the kept set)")
+    if async_config.packed_microbatch_tokens is not None:
+        reasons.append("packed_microbatch_tokens (the kept sets are not laid out into a packed round's bins)")
+    if async_config.isr_engine_reference:
+        reasons.append("isr_engine_reference (the engine re-score reads the uncut distribution)")
+    if reasons:
+        raise ValueError(f"sampling_mask_replay='rollout' is not supported with: {'; '.join(reasons)}.")
 
 
 def reject_unsupported_score_centering_loss(top_k: int, args, *, misaligned_accumulation: bool) -> None:

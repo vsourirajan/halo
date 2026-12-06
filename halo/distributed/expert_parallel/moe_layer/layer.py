@@ -67,6 +67,9 @@ class EPMoELayerBase(
     # probe, the fp32 upcast and the grad-sync hook cannot point at different modules. ``None``: the router is external
     # (Gemma4's sibling module), so nothing is adopted, no routing knob read, and only expert grad-sync hooks register.
     _ROUTER_ATTR: str | None = "gate"
+    # The external router's attribute on the decoder layer that holds this one, whose output routing replay rewrites
+    # through the family's ``install_sibling_router_replay``; ``None`` where the router is this layer's own.
+    SIBLING_ROUTER_ATTR: ClassVar[str | None] = None
 
     def __init__(self, original_layer: nn.Module, ep_config: EPConfig, weights_already_sharded: bool = False):
         """Wrap ``original_layer``'s MoE compute. Every family runs this order and overrides a step's hook, never the

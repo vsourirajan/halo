@@ -109,6 +109,10 @@ class RoutingReplayInjector:
         return len(self._layers)
 
     @property
+    def layers(self) -> tuple[EPMoELayerBase, ...]:
+        return tuple(self._layers)
+
+    @property
     def top_k(self) -> int:
         return int(self._layers[0].top_k)
 
@@ -282,7 +286,12 @@ class RoutingReplayInjector:
 
 
 def build_routing_replay_injector(model: nn.Module) -> RoutingReplayInjector:
+    """A layer whose router sits beside it in the decoder layer has that router's output routed through it first."""
     layers = dict(named_ep_layers(model))
+    for name, layer in layers.items():
+        if layer.SIBLING_ROUTER_ATTR is not None:
+            parent = model.get_submodule(name.rpartition(".")[0])
+            layer.install_sibling_router_replay(getattr(parent, layer.SIBLING_ROUTER_ATTR))
     return RoutingReplayInjector(
         list(layers.values()),
         engine_layers=int(text_config(unwrap_framework_wrappers(model).config).num_hidden_layers),
@@ -303,6 +312,10 @@ class RoutingReplayMixin:
         if mode == "none":
             return None
         injector = build_routing_replay_injector(self.model)
+        if mode == "rollout":
+            refusals = sorted({m.FAMILY.rollout_routing_replay_refusal for m in injector.layers} - {None})
+            if refusals:
+                raise ValueError(f"routing_replay='rollout' is not supported for this model: {'; '.join(refusals)}.")
         # The dense per-row path trims each row to its real span, and capture/arm must tile the same layout.
         self._replay_row_spans = self._trains_rows_densely
         reject_unsupported_routing_replay(

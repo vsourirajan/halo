@@ -44,11 +44,17 @@ def _turn_row(row: int, tokens: int, *, candidates: bool = True, trained: bool =
     )
 
 
+def _async_config(k: int | None, **extra) -> types.SimpleNamespace:
+    return types.SimpleNamespace(
+        score_centering_top_k=k, sampling_mask_replay="none", candidate_logprobs_width=lambda: k or 0, **extra
+    )
+
+
 def _host(k: int | None = K):
     host = types.SimpleNamespace(
         pad_token_id=0,
         _is_correction=False,
-        async_config=types.SimpleNamespace(score_centering_top_k=k),
+        async_config=_async_config(k),
         _batch_errors=BatchBuildFence(),
     )
     host._record_rows_without_candidates = types.MethodType(Trainer._record_rows_without_candidates, host)
@@ -100,7 +106,7 @@ def test_a_masked_or_dummy_row_stacks_as_unused_candidates():
 def test_a_trained_row_without_aligned_candidates_fails_the_batch_fence(rows):
     host = _host()
     host._record_rows_without_candidates(rows)
-    with pytest.raises(ValueError, match="score_centering_top_k=3"):
+    with pytest.raises(ValueError, match="3 candidate log-probs per token are captured"):
         host._batch_errors.reject()
 
 
@@ -138,9 +144,7 @@ def test_a_per_turn_row_carries_its_messages_candidates_and_a_missing_capture_is
         _tokenizer=tokenizer,
         _tools_schema=None,
         _rollout_routing_replay=False,
-        async_config=types.SimpleNamespace(
-            rollout_chat_template_kwargs={}, max_train_row_tokens=None, score_centering_top_k=K
-        ),
+        async_config=_async_config(K, rollout_chat_template_kwargs={}, max_train_row_tokens=None),
         _carry_reasoning=False,
         _rows_over_cap=0,
         _batch_errors=BatchBuildFence(),

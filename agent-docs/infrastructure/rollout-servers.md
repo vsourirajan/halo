@@ -635,7 +635,7 @@ server that does not answer is logged as unread.
 | An SGLang server launched with `--max-queued-requests` or `--disaggregation-mode` | A push pauses by re-queuing every running request, which a full queue aborts with a `503`; a disaggregated prefill server keeps its chunked request through the pause, and the cache flush after the update fails |
 | No reasoning parser, with `reasoning_price`, `reasoning_floor`, `carry_reasoning` or a vLLM reasoning cap | A cap answers `400` on every rollout, the price charges nothing, the floor scores maximal under-use |
 | `train_on_sampled_tokens` and a vLLM server whose logprobs carry no `token_id:` entries | Every turn trains on a re-tokenized render |
-| `score_centering_top_k` and a server whose one-token probe does not return that many candidates, as a distribution holding the sampled token (an SGLang image without the flat arrays) | No candidates, or the wrong ones, reach the objective ([Candidate log-probs](#candidate-log-probs)) |
+| `score_centering_top_k` or `sampling_mask_replay: rollout`, and a server whose one-token probe does not return that many candidates, as a distribution holding the sampled token (an image without the flat arrays, or vLLM under a `--max-logprobs` below K) | No candidates, or the wrong ones, reach the objective ([Candidate log-probs](#candidate-log-probs)) |
 | A server that, timed on a 64-token completion (the better of two, one idle sequence), would need over twice `request_timeout` to decode a full `rollout_max_tokens` turn (`verify_turn_deadline`); over half of it only warns, since a loaded server decodes slower per sequence | A timed-out episode trains as a masked row, so the batch keeps only the episodes that finished fast ([Monitoring](../training-methods/async-grpo/monitoring.md#halts)) |
 | A server whose prompt does not move with the reasoning level, where the trainer's does (`verify_server_chat_template`) | Its template ignores the level, and the reasoning terms charge for a contract the model never read ([Chat template](../training-methods/async-grpo/episodes.md#chat-template)) |
 | With `rollout_thinking: false`, a server whose generation prompt differs from the trainer's at any probed level, that does not answer the probe (a busy server timing it out), or whose reply to it carries no prompt ids (`verify_server_chat_template`) | Its template differs or goes unchecked, and one that ignores `enable_thinking` samples a reasoning block the trainer's render closes ([Thinking off](../training-methods/async-grpo/reasoning.md#thinking-off)) |
@@ -651,26 +651,33 @@ complete, since the engine loads one tensor at a time. Held dense tensors are bo
 
 ### Candidate log-probs
 
-`score_centering_top_k: K` asks the rollout engine for the K most probable tokens' log-probs at every generated token,
-which the objective subtracts as a tail mass. It needs `rollout_backend: sglang` and `train_on_sampled_tokens: true`.
-vLLM is refused: it returns one JSON object per candidate through a single-threaded API server, which cost 65% of rollout
-throughput at K=16 and 80% at K=32 (Qwen3.5-35B-A3B, 256 x 1,024 tokens, one B300; two API servers recover only
-1.72x). SGLang's flat arrays cost nothing beyond the run noise (about 4%) at either K, and online GRPO rolls out through
-vLLM only.
+`score_centering_top_k: K`, or the [sampling mask replay](../training-methods/async-grpo/objective.md#sampling-mask-replay)
+at `rollout_top_k: K`, asks the rollout engine for the K most probable tokens' log-probs at every generated token. Both
+engines return them as flat arrays, never one JSON object per candidate: on stock vLLM that object list is built by a
+single-threaded API server and cost 65% of rollout throughput at K=16 and 80% at K=32 (Qwen3.5-35B-A3B, 256 x 1,024
+tokens, one B300; two API servers recover only 1.72x), while SGLang's flat arrays cost nothing beyond the run noise
+(about 4%) at either K.
 
-The request is the chat route's `top_logprobs: K` with `return_meta_info` and `return_flat_raw_output_top_logprobs`; the
-reply carries `meta_info.output_top_logprobs_{val,idx}_flat_b64` (`float32` and `int32`, with their `_dtype` fields),
-`output_top_logprobs_shape` and `output_top_logprobs_null_prefix`, whose unfilled leading rows read as unused. A turn
-becomes two arrays, `int32` ids with `-1` for an unused slot and `float32` log-probs with `-inf`, carried to the batch as
-`[rows, completion_width, K]` beside the completions. SGLang's float32 minimum reads as probability zero.
+On SGLang the request is the chat route's `top_logprobs: K` with `return_meta_info` and
+`return_flat_raw_output_top_logprobs`; the reply carries `meta_info.output_top_logprobs_{val,idx}_flat_b64` (`float32` and
+`int32`, with their `_dtype` fields), `output_top_logprobs_shape` and `output_top_logprobs_null_prefix`, whose unfilled
+leading rows read as unused. On vLLM the image's source edits (`docker/vllm/patches/patch_vllm_source.py`) add
+`return_flat_top_logprobs`: the request turns on the engine's `FlatLogprobs`, each per-token entry keeps the sampled token
+alone, and the choice carries `flat_top_logprobs` (`ids` int32 and `logprobs` float32, base64 little-endian, `shape`
+`[tokens, K]`, rank order). vLLM caps K at `--max-logprobs` (default 20). A turn becomes two arrays, `int32` ids with `-1`
+for an unused slot and `float32` log-probs with `-inf`, carried to the batch as `[rows, completion_width, K]` beside the
+completions. SGLang's float32 minimum reads as probability zero, and on vLLM a `-inf` slot (a token the sampler's cut
+removed) loses its id too.
 
-The candidates are the temperature-scaled softmax over the whole vocabulary, and the sampled token's own log-prob equals
-its candidate entry exactly. That holds only for a plain sampler (`top_p` 1, `top_k` off, `min_p` 0, no repetition
-penalty): every request states each filter explicitly, since the engine otherwise fills an omitted one from the model's
-`generation_config.json` (Qwen3.5: `top_k` 20, `top_p` 0.95), and the run refuses any cut or penalty before its server
-preflights. With `SGLANG_RETURN_ORIGINAL_LOGPROB` set the values are pre-temperature, which the sampler probe refuses at a
-temperature other than 1. A one-token startup probe refuses an image that does not return the arrays, or returns
-candidates that are no distribution holding the sampled token at its own log-prob.
+Under a plain sampler (`top_p` 1, `top_k` off, `min_p` 0, no repetition penalty) the candidates are the
+temperature-scaled softmax over the whole vocabulary, and the sampled token's own log-prob equals its candidate entry
+exactly; score centering refuses any cut or penalty outside the sampling mask replay. Every request states each filter
+explicitly, since the engine otherwise fills an omitted one from the model's `generation_config.json` (Qwen3.5: `top_k`
+20, `top_p` 0.95; Gemma 4: `top_k` 64, `top_p` 0.95). Under `--logprobs-mode processed_logprobs` and a top-k/top-p cut,
+vLLM's candidates are the renormalized cut: the kept tokens sum to mass 1 and every removed one reads `-inf`, which the
+sampling mask replay reads as the kept set. With `SGLANG_RETURN_ORIGINAL_LOGPROB` set the values are pre-temperature,
+which the sampler probe refuses at a temperature other than 1. A one-token startup probe refuses an image that does not
+return the arrays, or returns candidates that are no distribution holding the sampled token at its own log-prob.
 
 A flat reply is 0.17 MB per 1,000 tokens at K=16 and 0.33 MB at K=32, decoded and parsed in under 1 ms. A turn that
 returns no candidates, or fewer rows than sampled tokens, fails the batch on every rank, as does a row re-tokenized from
@@ -988,7 +995,7 @@ SGLANG_MODEL=Qwen/Qwen3-0.6B SGLANG_MODEL_DIR=/path/to/checkpoints docker compos
   capture hook. The payload (base64 raw int32, decoded by the model's own layer and top-k counts) sits
   in each choice's `meta_info` when sampled ids are captured, response-level under
   `sglext.routed_experts` otherwise; rows cover the full sequence. The capturer exits at start for a dense
-  model and Gemma 4 (no `num_experts_per_tok`; Gemma 4 has no routing replay on either engine). Families with
+  model and Gemma 4 (no `num_experts_per_tok`; Gemma 4 replays its routing under `routing_replay: recompute` only). Families with
   a passing R3 row: [Coverage](#coverage).
 - **`--enable-torch-compile`** is refused under `routing_replay: rollout`, as capture under it returns corrupt rows.
   With no replay, on 0.5.22, a server under the flag does not start on Qwen3-30B-A3B and takes about 10 minutes to

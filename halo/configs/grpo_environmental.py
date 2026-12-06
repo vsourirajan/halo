@@ -5,7 +5,7 @@ import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field, fields
 from datetime import timedelta
-from typing import Any, ClassVar, Literal
+from typing import Any, ClassVar, Literal, get_args
 
 from halo.config_validation import (
     ValidatedConfig,
@@ -42,6 +42,8 @@ from halo.weight_sync.group_layout import SyncTopologySetting, validate_sync_top
 logger = logging.getLogger(__name__)
 
 _ROLLOUT_SERVER_KEYS = frozenset({"url", "group_port", "group_host", "node"})
+
+SamplingMaskReplay = Literal["none", "rollout"]
 
 
 @dataclass(frozen=True)
@@ -351,6 +353,17 @@ class AsyncRolloutConfig(
             "See agent-docs/training-methods/async-grpo/objective.md#routing-replay."
         },
     )
+    sampling_mask_replay: SamplingMaskReplay = field(
+        default="none",
+        metadata={
+            "help": "Sampler-cut replay: 'rollout' asks the vLLM server for its top rollout_top_k candidates of the "
+            "processed distribution at every sampled token, whose finite entries are the set the top-k/top-p cut "
+            "kept, and every trainer scoring pass renormalizes the policy over that set, so the trainer's log-probs "
+            "are the truncated distribution's like the sampler's. Needs rollout_top_k, vLLM with "
+            "--logprobs-mode processed_logprobs, and no min_p or repetition penalty. "
+            "See agent-docs/training-methods/async-grpo/objective.md#sampling-mask-replay."
+        },
+    )
     length_ordered_microbatches: bool | None = field(
         default=None,
         metadata={
@@ -570,6 +583,7 @@ class AsyncRolloutConfig(
         require_finite(owner, ge=0, lt=1, **present(episode_error_rate_limit=self.episode_error_rate_limit))
         require_int(owner, ge=1, episode_error_round_limit=self.episode_error_round_limit)
         require_int(owner, ge=1, **present(tool_parser_watch_rounds=self.tool_parser_watch_rounds))
+        self._validate_sampling_mask_replay(owner)
         # The breaker is the only writer of the skip flag: without it the condition could never fire.
         if self.early_stop_on_skipped_updates and self.skip_update_masked_frac is None:
             raise ValueError(
@@ -648,6 +662,38 @@ class AsyncRolloutConfig(
                 "entries alone name the servers, so it would never be dialed. Remove it, or add it to the list."
             )
 
+    def _validate_sampling_mask_replay(self, owner: str) -> None:
+        """The cut is replayed from the candidates, so they must hold all of it: a top-k bounds the kept set, and a
+        min-p or repetition penalty would reshape the kept tokens' sampler probabilities past what the trainer sees."""
+        if self.sampling_mask_replay not in get_args(SamplingMaskReplay):
+            raise ValueError(
+                f"{owner}: sampling_mask_replay must be one of {get_args(SamplingMaskReplay)}, "
+                f"got {self.sampling_mask_replay!r}"
+            )
+        if self.sampling_mask_replay == "none":
+            return
+        reasons = []
+        if self.rollout_top_k < 1:
+            reasons.append("rollout_top_k is off (-1): only a top-k bounds the kept set the candidates must cover")
+        if self.rollout_min_p > 0:
+            reasons.append(f"rollout_min_p={self.rollout_min_p}")
+        if self.rollout_repetition_penalty != 1.0:
+            reasons.append(f"rollout_repetition_penalty={self.rollout_repetition_penalty}")
+        if self.score_centering_top_k is not None and self.score_centering_top_k != self.rollout_top_k:
+            reasons.append(
+                f"score_centering_top_k={self.score_centering_top_k} differs from rollout_top_k={self.rollout_top_k}: "
+                "under the replay the candidates are the kept set, so set them equal"
+            )
+        if reasons:
+            raise ValueError(f"{owner}: sampling_mask_replay='rollout' is not supported with: {'; '.join(reasons)}.")
+
+    def candidate_logprobs_width(self) -> int:
+        """Candidates per generated token the rollout captures: the top-k under the sampler-cut replay, which also
+        serves score centering, else score centering's ``K``; 0 = none."""
+        if self.sampling_mask_replay == "rollout":
+            return self.rollout_top_k
+        return self.score_centering_top_k or 0
+
     def _reject_reasoning_knobs_without_thinking(self, owner: str) -> None:
         unread = "it sets how the reasoning terms charge, and no turn reasons"
         cap = (
@@ -716,7 +762,7 @@ class AsyncRolloutConfig(
         return RolloutConfig(
             **mirrored,
             capture_token_ids=self.train_on_sampled_tokens,
-            capture_candidate_logprobs=self.score_centering_top_k or 0,
+            capture_candidate_logprobs=self.candidate_logprobs_width(),
             capture_routed_experts=self.routing_replay == "rollout",
             stop_token_ids=stop_token_ids,
             reasoning_end_token_id=reasoning_end_token_id,

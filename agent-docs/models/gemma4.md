@@ -60,7 +60,9 @@ pinned engines read it ([Exported `config.json`](../reference/checkpoints.md#exp
 Both pinned engines read the fused expert pair the gather emits, so RL weight sync runs on either
 `rollout_backend`. On SGLang it needs this repo's image: the router folds `scale` into its norm once
 behind a latch, so a synced router weight would never reach routing, and `Dockerfile.sglang` patches
-that (`docker/sglang/patches/`). Gemma 4 has no routing replay on either engine
+that (`docker/sglang/patches/`). Neither engine captures Gemma 4's routing, so it replays under
+`routing_replay: recompute` only ([Routing replay](../training-methods/async-grpo/objective.md#routing-replay)): the EP
+layer rewrites the sibling router's output, gating the recorded picks from the router's live probabilities
 ([Rollout Servers](../infrastructure/rollout-servers.md#which-families-each-engine-serves)).
 
 ## Configs
@@ -73,7 +75,7 @@ The DPO and SMPO configs (`examples/preference/gemma4/`, EP=8 at 4,096 tokens) k
 
 Online GRPO: `examples/grpo/online/gemma4/online-grpo-gemma4-26b-a4b-dapo-math.yaml`. Async GRPO with Environments: `examples/grpo/environmental/gemma4/vllm/` plus the `sglang/` ep1 siblings; both need `use_chunked_grpo_logprobs` for the 262k vocabulary, and the chunked sweep applies the head's `final_logit_softcapping` ([Memory and Throughput](../training-methods/async-grpo/performance.md#chunked-log-probs)). Either `rollout_backend` takes the weight sync ([Export](#export)).
 
-Gemma 4's bf16 log-probs carry several nats of noise at low-probability tokens on every bf16 path, the engines and the trainer alike, while fp32 agrees to 0.001. That noise enters the importance ratios, so the engine startup probe compares only the positions the model scores confidently ([Engine reference](../training-methods/async-grpo/objective.md#engine-reference)). Router logits sit near 0.02 to 0.06, so top-k margins are thin and exact ties common. vLLM keeps fp32 router logits where the trainer and SGLang round to bf16, so routing differs on about half of the (layer, token) pairs of fixed text (48.9%, stock bf16 against fp32). The family has no routing replay, and forcing routing alone would not close the gap: on CPU kernels against fp32 it moves 0.68 nats to 0.62, attention at fp32 to 0.59, and both to 0.21.
+Gemma 4's bf16 log-probs carry several nats of noise at low-probability tokens on every bf16 path, the engines and the trainer alike, while fp32 agrees to 0.001. That noise enters the importance ratios, so the engine startup probe compares only the positions the model scores confidently ([Engine reference](../training-methods/async-grpo/objective.md#engine-reference)). Router logits sit near 0.02 to 0.06, so top-k margins are thin and exact ties common. vLLM keeps fp32 router logits where the trainer and SGLang round to bf16, so routing differs on about half of the (layer, token) pairs of fixed text (48.9%, stock bf16 against fp32). The family replays its routing under `recompute` only, and forcing routing alone would not close the gap: on CPU kernels against fp32 it moves 0.68 nats to 0.62, attention at fp32 to 0.59, and both to 0.21.
 
 Attention LoRA (the `-lora-` recipes) adapts the language model alone. The vision tower's
 projections carry the same `q_proj`…`o_proj` names but are `Gemma4ClippableLinear`, a wrapper holding
