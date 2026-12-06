@@ -31,7 +31,7 @@ A resumed run restores `step` with the optimizer state, so it rounds exactly as 
 
 ## Fused launch
 
-On sm_100 and sm_103 (B200, B300) one launch steps up to 256 bf16 parameters that share a device, dtypes and launch specialization, so a step costs a few launches whatever the parameter count. A launch goes out as soon as its 256 are collected, while the host builds the rest. On any other GPU, Hopper included, each launch steps one parameter. The optimizer's build line names the step the run's bf16 parameters take: `fused Triton step, up to 256 per launch`, `up to 1 per launch`, or `eager step` off CUDA.
+On sm_90, sm_100, sm_103 and sm_120 (H100, B200, B300, RTX PRO 6000) one launch steps up to 256 bf16 parameters that share a device, dtypes and launch specialization, so a step costs a few launches whatever the parameter count. A launch goes out as soon as its 256 are collected, while the host builds the rest. On any other GPU each launch steps one parameter. The optimizer's build line names the step the run's bf16 parameters take: `fused Triton step, up to 256 per launch`, `up to 1 per launch`, or `eager step` off CUDA.
 
 A per-step table, copied to the device pinned and non-blocking, holds one row per tensor: its local-shard offsets, element count, scalars, seed and first program. Each program steps up to 16 consecutive 1024-element blocks of one tensor, which it finds by binary search over the first-program column (8 probes at the cap). The block's index within its tensor keys the Philox counter, so every element draws the noise a launch over its tensor alone would, and the result is bit-identical to stepping each tensor in its own launch.
 
@@ -54,6 +54,8 @@ The host bookkeeping (`state["step"]` and first-step state) still moves until `s
 Measured on Halo 1.1.0 or earlier, except the fused launch.
 
 The fused launch, checked bit for bit against one tensor per launch, gains 4.1% under FSDP2, 2.1% at ep1 and 1.5% at ep8, and changes ep2 by −0.1% (Halo 1.2.0, 8× B300, 4,096-token sequences). The fixed launch table compiles no variant mid-run, which holds the worst ep8 step to 1.01× the median, against 1.44–1.48× on a table that grows.
+
+On one H100 SXM, where one tensor per launch leaves the device waiting on the host, a step over Inkling-2-Mini's attention LoRA shapes (240 tensors, 6.9M elements) takes 2.7 ms against 38.5 ms, and 40 large tensors (629M elements) take 3.9 ms of device time against 6.6 ms. On one RTX PRO 6000 the LoRA step takes 2.6 ms against 22.2 ms, and the large tensors the same device time (6.74 against 6.72 ms). Every parameter and moment is bit-identical either way.
 
 On GPT-OSS-20B, AdamWBF16 steps in 31.8 ms against 62.0 ms for `adamw_torch_fused` (−49%), at the same 134.2 GB peak and the same bf16 (4B) state dtype. The model has 24 layers, 32 experts and 20.91B parameters, about 14B of them trainable with the first 8 layers frozen, on one B300 (SM103) in the Blackwell image.
 
@@ -137,7 +139,7 @@ torchrun --nproc_per_node=1 tests/gpu/optimizers/test_adamw_bf16.py
 # Fused launch vs per-tensor launches, bit for bit, incl. FSDP2 shards, resume and Qwen3-8B scale (2 GPUs)
 torchrun --nproc_per_node=2 tests/gpu/optimizers/test_adamw_bf16_fused.py
 
-# Launch tables, the kernel comparison under Triton's interpreter, the per-element code compiled for sm_90, sm_100 and sm_103 (CPU)
+# Launch tables, the kernel comparison under Triton's interpreter, the per-element code compiled for sm_90, sm_100, sm_103 and sm_120 (CPU)
 python tests/cpu/optimizers/test_adamw_bf16_fused_launch.py
 
 # The device skip flag on every path of AdamWBF16 and Muon, interpreted for the Triton ones (CPU)
