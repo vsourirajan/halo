@@ -4,6 +4,7 @@ param, failure isolation, and which failures reconnect."""
 
 from __future__ import annotations
 
+import threading
 import time
 import weakref
 
@@ -551,6 +552,68 @@ def test_a_reconnect_clears_the_restart_mark():
     pool.reconnect_servers()
 
     assert closed == ["local"] and not pool._restarted_urls
+
+
+def _push(pool: WeightSyncPool, start: int, count: int) -> None:
+    for index in range(start, start + count):
+        pool.update_named_param(f"w{index}", torch.full((128,), float(index)))
+
+
+def _gated(wire: Wire) -> threading.Event:
+    """Hold every chunk after the first on the wire until the returned event is set."""
+    gate = threading.Event()
+    send = wire.client._broadcast_chunk
+
+    def held_send(chunk, final):
+        if wire.chunks:
+            assert gate.wait(5), "the gate was never opened"
+        return send(chunk, final)
+
+    wire.client._broadcast_chunk = held_send
+    return gate
+
+
+def test_a_chunk_after_the_first_goes_out_while_the_next_is_gathered(monkeypatch):
+    """The first chunk stays in line, so a failure of it is still replayed; the trainer gathers on past the rest."""
+    monkeypatch.setattr("halo.weight_sync.pool.WEIGHT_SYNC_CHUNK_BYTES", 4096)
+    wires = [Wire(), Wire()]
+    pool, _clients = _bare_pool(2, wires=wires)
+    gates = [_gated(wire) for wire in wires]
+
+    _push(pool, 0, 9)
+    assert [len(wire.chunks) for wire in wires] == [1, 1], "the first chunk must land before the push goes on"
+    _push(pool, 9, 10)  # cuts a second chunk, held on the wire, and buffers past it
+    assert [len(wire.chunks) for wire in wires] == [1, 1]
+    assert pool._chunk_in_flight is not None and not pool._chunk_in_flight.done()
+
+    for gate in gates:
+        gate.set()
+    pool.finish_weight_update()
+    for wire in wires:
+        assert [name for name, _ in wire.sent] == [f"w{index}" for index in range(19)]
+        assert all(torch.equal(sent, torch.full((128,), float(index))) for index, (_, sent) in enumerate(wire.sent))
+
+
+def test_a_failed_background_chunk_fails_the_sync_and_drops_the_buffer(monkeypatch):
+    monkeypatch.setattr("halo.weight_sync.pool.WEIGHT_SYNC_CHUNK_BYTES", 4096)
+    wire = Wire()
+    pool, clients = _bare_pool(1, wires=[wire])
+    _push(pool, 0, 9)
+    wire.fail_on_send = True
+    _push(pool, 9, 10)
+
+    with pytest.raises(RuntimeError, match="chunk flush"):
+        pool.finish_weight_update()
+    assert clients[0]._param_buffer == [] and wire.closed == 0
+
+
+def test_background_sends_off_keeps_every_chunk_in_line(monkeypatch):
+    monkeypatch.setattr("halo.weight_sync.pool.WEIGHT_SYNC_CHUNK_BYTES", 4096)
+    monkeypatch.setenv("HALO_WEIGHT_SYNC_BACKGROUND_SEND", "0")
+    wire = Wire()
+    pool, _clients = _bare_pool(1, wires=[wire])
+    _push(pool, 0, 18)
+    assert len(wire.chunks) == 2 and pool._chunk_in_flight is None
 
 
 if __name__ == "__main__":

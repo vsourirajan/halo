@@ -111,6 +111,24 @@ class UpdateStream(ABC):
         self._param_buffer = held
         self._buffered_bytes = sum(snapshot.nbytes for _, snapshot in held)
 
+    def take_chunk(self) -> tuple[list[tuple[str, torch.Tensor]], torch.cuda.Event | None]:
+        """Remove what :meth:`flush_chunk` would send from the buffer, with the event its copies complete on, for
+        :meth:`send_taken_chunk` on another thread; an incomplete co-load group stays buffered."""
+        chunk, held = split_co_loaded(self._param_buffer, self._co_load_groups)
+        if chunk:
+            self._param_buffer = held
+            self._buffered_bytes = sum(snapshot.nbytes for _, snapshot in held)
+        return chunk, self._snapshot_event
+
+    def send_taken_chunk(self, chunk: list[tuple[str, torch.Tensor]], event: torch.cuda.Event | None) -> None:
+        """Send a chunk :meth:`take_chunk` removed into the open update. Not replayable, so only once a chunk is on the
+        wire."""
+        if self.can_replay_sync:
+            raise RuntimeError("a taken chunk cannot be the update's first, whose failure must stay replayable")
+        if event is not None:
+            event.synchronize()
+        self._transmit_chunk(chunk)
+
     def finish_weight_update(self) -> None:
         """Send the tail chunk, close the update and resume the engine(s); no-op if nothing was buffered."""
         if not self._param_buffer and not self._update_open:

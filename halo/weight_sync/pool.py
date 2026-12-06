@@ -5,11 +5,13 @@ import logging
 import threading
 import time
 from collections.abc import Callable, Iterable
+from concurrent.futures import Future, ThreadPoolExecutor
 from functools import partial
 from typing import Any
 
 import torch
 
+from halo.env import weight_sync_sends_in_background
 from halo.weight_sync.chunking import WEIGHT_SYNC_CHUNK_BYTES, resolve_sync_device, snapshot_to_sync_device
 from halo.weight_sync.clients.base import WeightSyncClientBase
 from halo.weight_sync.clients.server_calls import map_concurrently
@@ -62,6 +64,9 @@ class WeightSyncPool:
         self._reconnect_lock = threading.Lock()
         # Servers known to have restarted whose client still holds the old peer's communicator.
         self._restarted_urls: set[str] = set()
+        # One chunk at a time goes out behind the gather, in order.
+        self._background_sender = ThreadPoolExecutor(max_workers=1, thread_name_prefix="weight-sync-send")
+        self._chunk_in_flight: Future | None = None
         self._client_cls = client_cls
         validate_sync_topology(topology, server_configs)
         self._group_host = resolve_group_host(server_configs) if topology == "single_group" else None
@@ -169,6 +174,7 @@ class WeightSyncPool:
         if not self._initialized or not self._clients:
             return
         try:
+            self._await_chunk_in_flight()
             self._run_on_every_client(lambda index: self._clients[index].finish_weight_update(), "final flush")
         finally:
             self._stager.release()
@@ -176,6 +182,7 @@ class WeightSyncPool:
 
     def abort_weight_update(self) -> None:
         """Close the open update on every server after a failed sync; never raises."""
+        self._settle_chunk_in_flight()
         for index, client in enumerate(self._clients):
             if self._is_marked_restarted(index):
                 client.close_communicator_of_restarted_server()
@@ -186,6 +193,7 @@ class WeightSyncPool:
 
     def close_communicator(self) -> None:
         """Close every client; one marked restarted is released without contacting its old peer, which is gone."""
+        self._settle_chunk_in_flight()
         for index, client in enumerate(self._clients):
             try:
                 if self._is_marked_restarted(index):
@@ -319,9 +327,60 @@ class WeightSyncPool:
         return client
 
     def _flush_chunk_to_every_server(self) -> None:
+        self._await_chunk_in_flight()
+        if self._sends_in_background():
+            taken = [client.take_chunk() for client in self._clients]
+            self._buffered_bytes = max(client.buffered_bytes for client in self._clients)
+            if any(chunk for chunk, _ in taken):
+                self._chunk_in_flight = self._background_sender.submit(self._send_taken, taken)
+            return
         self._run_on_every_client(lambda index: self._clients[index].flush_chunk(), "chunk flush")
         # Every client holds the same snapshots, so what one kept back for a co-load partner they all did.
         self._buffered_bytes = max((client.buffered_bytes for client in self._clients), default=0)
+
+    def _sends_in_background(self) -> bool:
+        """Past each server's first chunk, which stays in line so its failure is replayed, vLLM per-server pushes go out
+        on a thread of their own while the trainer gathers the next chunk."""
+        return (
+            self._topology == "per_server"
+            and weight_sync_sends_in_background()
+            and all(client.OVERLAPS_CHUNK_LANDING and not client.can_replay_sync for client in self._clients)
+        )
+
+    def _send_taken(self, taken: list[tuple[list[tuple[str, torch.Tensor]], torch.cuda.Event | None]]) -> None:
+        def send(index: int) -> str | None:
+            chunk, event = taken[index]
+            try:
+                self._clients[index].send_taken_chunk(chunk, event)
+            except Exception as e:
+                return f"{self.server_configs[index]['url']}: {e}"
+            return None
+
+        outcomes = [send(0)] if len(taken) == 1 else map_concurrently(send, range(len(taken)))
+        errors = [e for e in outcomes if e is not None]
+        if errors:
+            raise RuntimeError(
+                f"Weight sync (chunk flush) failed for {len(errors)}/{len(taken)} {self._client_cls.BACKEND_NAME} "
+                f"server(s) — continuing would train on stale-policy rollouts. Failures: {'; '.join(errors)}"
+            )
+
+    def _await_chunk_in_flight(self) -> None:
+        future, self._chunk_in_flight = self._chunk_in_flight, None
+        if future is None:
+            return
+        try:
+            future.result()
+        except BaseException:
+            for client in self._clients:
+                client.drain_param_buffer()
+            raise
+
+    def _settle_chunk_in_flight(self) -> None:
+        """Let a background send end before an abort or a close touches its clients; never raises."""
+        try:
+            self._await_chunk_in_flight()
+        except BaseException as e:
+            logger.error(f"Weight-sync background chunk send failed: {e}")
 
     def _run_on_every_client(self, operation: Callable[[int], None], what: str) -> None:
         """Run ``operation(index)`` on every client concurrently, raising one aggregated failure. Indexed, so a

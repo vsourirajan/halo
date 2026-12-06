@@ -106,6 +106,12 @@ paused, as any mid-stream failure does, and an abort logs it; the first chunk is
 replayable. A vLLM `single_group` overlaps the same way: the trainer gathers the next chunk once the broadcast is done
 and reads every server's reply before the next declare. SGLang waits on every chunk.
 
+Under `per_server` on vLLM a chunk after each server's first is also sent from a thread of its own
+(`HALO_WEIGHT_SYNC_BACKGROUND_SEND`, on by default): the trainer goes on gathering and snapshotting the next chunk
+while the broadcast and the landing of this one run, and waits for it before the next chunk or the close. That holds
+one more chunk's snapshots on the forwarding GPU. A failure of that send fails the sync at the next chunk or the
+close, unreplayable as any chunk after the first is. `0` sends every chunk in line.
+
 The sync's expert gather delivers each layer to the forwarding rank alone, over the EP group's ring
 (`gather_cat_to_rank`: SUM-reduced byte windows, bit exact, one window on every other rank), so no other rank
 assembles a layer. A ring reduce moves about as many bytes per link as an all-gather; the gain is the absent assembly

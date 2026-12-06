@@ -128,6 +128,11 @@ def uses_prefetch_submit_first() -> bool:
     return env_flag("HALO_PREFETCH_SUBMIT_FIRST", True)
 
 
+def weight_sync_sends_in_background() -> bool:
+    """Whether a vLLM per-server weight sync sends a chunk after the first while the trainer gathers the next."""
+    return env_flag("HALO_WEIGHT_SYNC_BACKGROUND_SEND", True)
+
+
 def watchdog_bounded_seconds() -> float:
     """Longest a rank may block in one rollout call, since every peer waits at the next collective."""
     return nccl_timeout().total_seconds() * WATCHDOG_WARN_FRACTION
