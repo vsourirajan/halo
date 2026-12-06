@@ -62,7 +62,11 @@ def _host():
         ),
         _batch_errors=BatchBuildFence(),
         async_config=types.SimpleNamespace(
-            rollout_chat_template_kwargs={}, max_train_row_tokens=None, score_centering_top_k=None
+            rollout_chat_template_kwargs={},
+            max_train_row_tokens=None,
+            score_centering_top_k=None,
+            sampling_mask_replay="none",
+            candidate_logprobs_width=lambda: 0,
         ),
         _carry_reasoning=False,
         _rows_over_cap=0,

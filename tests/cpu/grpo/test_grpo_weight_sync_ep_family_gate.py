@@ -198,6 +198,7 @@ def test_the_script_asks_servers_for_a_push_format_only_where_a_base_is_pushed(m
         train_on_sampled_tokens=False,
         rollout_weight_precision="bf16",
         score_centering_top_k=None,
+        candidate_logprobs_width=lambda: 0,
     )
     environment = SimpleNamespace(carry_reasoning=False, get_tools_schema=list, TOOLS_ARRIVE_ON_RESET=False)
 

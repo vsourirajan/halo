@@ -40,6 +40,7 @@ def _reject(overrides=None, args=None, misaligned_accumulation=False):
 
 def test_a_supported_run_and_a_run_with_the_knob_off_pass():
     _reject()
+    _reject({"rollout_backend": "vllm"})
     off = AsyncRolloutConfig(rollout_backend="vllm", train_on_sampled_tokens=False, rollout_top_p=0.9)
     reject_unsupported_score_centering(off)
 
@@ -47,7 +48,6 @@ def test_a_supported_run_and_a_run_with_the_knob_off_pass():
 @pytest.mark.parametrize(
     ("overrides", "args", "match"),
     [
-        ({"rollout_backend": "vllm"}, {}, "single API-server process"),
         ({"train_on_sampled_tokens": False}, {}, "train_on_sampled_tokens: false"),
         ({"rollout_top_p": 0.9}, {}, r"\{'rollout_top_p': 0.9\}"),
         ({"rollout_top_k": 20}, {}, r"\{'rollout_top_k': 20\}"),
@@ -77,8 +77,8 @@ def test_a_temperature_alone_leaves_the_sampler_plain():
 
 
 def test_several_reasons_are_reported_together():
-    with pytest.raises(ValueError, match=r"rollout_backend: 'vllm'.*train_on_sampled_tokens: false"):
-        _reject({"rollout_backend": "vllm", "train_on_sampled_tokens": False})
+    with pytest.raises(ValueError, match=r"train_on_sampled_tokens: false.*\{'rollout_top_p': 0.9\}"):
+        _reject({"train_on_sampled_tokens": False, "rollout_top_p": 0.9})
     with pytest.raises(ValueError, match=r"num_iterations=2.*beta=0.04"):
         _reject(args={"num_iterations": 2, "beta": 0.04})
 

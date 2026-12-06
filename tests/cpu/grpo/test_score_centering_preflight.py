@@ -66,7 +66,7 @@ def test_the_environmental_script_arms_the_probe_from_the_knob():
         for node in calls
         if ast.unparse(node.func) == "ServerRequirements"
     ]
-    assert any("async_config.score_centering_top_k" in r.get("candidate_logprobs", "") for r in requirements)
+    assert any("async_config.candidate_logprobs_width()" in r.get("candidate_logprobs", "") for r in requirements)
 
 
 if __name__ == "__main__":
