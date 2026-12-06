@@ -208,5 +208,21 @@ def test_the_chunk_budget_is_read_once_from_the_env_in_megabytes(monkeypatch, va
     assert int(budget) == expected
 
 
+@pytest.mark.parametrize(("value", "expected"), [(None, 2**30), ("4096", 4 * 2**30)])
+def test_the_packed_buffer_is_read_once_from_the_env_and_sets_the_chunk_default(monkeypatch, value, expected):
+    """Read in a fresh interpreter, since the module latches it."""
+    monkeypatch.delenv("HALO_WEIGHT_SYNC_CHUNK_MB", raising=False)
+    if value is None:
+        monkeypatch.delenv("HALO_WEIGHT_SYNC_PACKED_MB", raising=False)
+    else:
+        monkeypatch.setenv("HALO_WEIGHT_SYNC_PACKED_MB", value)
+    script = (
+        "import halo.weight_sync.chunking as c; from halo.weight_sync.transport.packed_broadcast import "
+        "PACKED_BUFFER_BYTES as p; print(f'SIZES:{p},{c.WEIGHT_SYNC_CHUNK_BYTES}')"
+    )
+    [sizes] = probe_findings(script, "SIZES:")
+    assert sizes == f"{expected},{expected}"
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
