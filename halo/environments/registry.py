@@ -16,6 +16,7 @@ from halo.environments.protocols.native_tool_use import NativeToolUseEnvironment
 from halo.environments.protocols.react import build_react_math_environment, build_react_search_environment
 from halo.environments.tasks.coding.code_contests import CodeContestsEnvironment
 from halo.environments.tasks.coding.swe import SweEnvironment
+from halo.environments.tasks.drug_discovery import DrugDiscoveryEnvironment
 from halo.environments.tasks.litmus import LitmusEnvironment
 from halo.environments.tasks.qa import ExamQAEnvironment, build_qa_search_environment
 from halo.environments.tools.definitions import NativeToolRegistry
@@ -149,6 +150,7 @@ def _register_builtins():
     register_environment("codeforces", lambda c: CodeContestsEnvironment(**{"output_comparison": "tokens", **c}))
     register_environment("exam_qa", lambda c: ExamQAEnvironment(**c))
     register_environment("litmus", lambda c: LitmusEnvironment(**c))
+    register_environment("drug_discovery", lambda c: DrugDiscoveryEnvironment(**c))
     register_environment("organization", lambda c: _build_organization(**c))
 
 

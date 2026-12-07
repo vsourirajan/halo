@@ -31,6 +31,7 @@ _ENV_KWARGS = {
     "swe": {"sandbox_backend": "local"},
     "exam_qa": {},
     "litmus": {},
+    "drug_discovery": {},
     "native_math": {},
     "native_coding": {},
     "native_combined": {},
@@ -49,6 +50,7 @@ _CLASS_DEFAULT_MAX_TURNS = {
     "swe": 20,
     "exam_qa": 8,
     "litmus": 1,
+    "drug_discovery": 12,
     "organization": 400,
 }
 
@@ -58,6 +60,7 @@ _REQUIRES_ANSWER = {
     "codeforces",
     "exam_qa",
     "litmus",
+    "drug_discovery",
     "qa_search",
     "react_math",
     "react_search",

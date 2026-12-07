@@ -22,6 +22,7 @@ An episode ends when the environment reports it done, or at `max_turns`.
 | `qa_search` | `NativeToolUseEnvironment` (factory) | `web_search` (+ `python` under `include_python_tools`) | 10 |
 | `exam_qa` | `ExamQAEnvironment` | none; `web_search` under `open_book` | 8 |
 | `litmus` | `LitmusEnvironment` | none; graded by the row's Litmus answer contract (`context_fields`) | 1 |
+| `drug_discovery` | `DrugDiscoveryEnvironment` | `inspect_molecule`, `query_assay`, `query_knowledge_base`, `eval_predicate`, `calculate` (all in-process, zero sandbox) | 12 |
 | `swe` | `SweEnvironment` | `run_code`, `run_bash_command`, workspace file ops | 20 |
 | `code_contests` | `CodeContestsEnvironment` | scratchpad test tool, `submit_solution` (+ [`notes`](tasks/code-contests/tools.md#notes) under `notes`) | 15 |
 | `codeforces` | `CodeContestsEnvironment` | same, graded by token comparison | 15 |

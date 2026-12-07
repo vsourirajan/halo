@@ -6,6 +6,7 @@ import math
 import re
 import threading
 from collections.abc import Callable
+from typing import Any
 
 from halo.environments.sandbox.base import SANDBOX_DEFAULT_TIMEOUT
 from halo.environments.sandbox.repl import REPL_NO_OUTPUT_MESSAGE, repl_timeout_message
@@ -320,3 +321,46 @@ def run_python_sandboxed(code: str, timeout: float = SANDBOX_DEFAULT_TIMEOUT) ->
         return _error_observation(e)
 
     return _run_with_timeout(lambda: _run_python_sandboxed_inner(code), timeout)
+
+
+def evaluate_predicate_sandboxed(
+    code: str,
+    fn_names: tuple[str, ...],
+    items: list[dict[str, Any]],
+    *,
+    timeout: float = SANDBOX_DEFAULT_TIMEOUT,
+) -> tuple[list[bool] | None, str | None]:
+    """Compile ``code`` under the in-process AST guard and apply the first callable named in ``fn_names`` to each
+    item dict. Returns ``(predictions, None)`` on success or ``(None, error_message)`` on violation/error/timeout."""
+    try:
+        _validate_sandbox_ast(code)
+    except ValueError as e:
+        return None, str(e)
+
+    box: dict[str, Any] = {}
+
+    def _run() -> str:
+        namespace: dict[str, Any] = {"__builtins__": SAFE_PYTHON_BUILTINS, **_OPERATOR_GUARDS}
+        try:
+            exec(_compile_sandboxed(code, "exec"), namespace)
+        except Exception as exc:
+            box["error"] = f"compile/exec failed: {exc}"
+            return ""
+        fn = next((namespace[name] for name in fn_names if callable(namespace.get(name))), None)
+        if fn is None:
+            box["error"] = f"code must define one of {fn_names}"
+            return ""
+        preds: list[bool] = []
+        for idx, item in enumerate(items):
+            try:
+                preds.append(bool(fn(dict(item))))
+            except Exception as exc:
+                box["error"] = f"predicate raised on item {idx}: {exc}"
+                return ""
+        box["preds"] = preds
+        return "ok"
+
+    status = _run_with_timeout(_run, timeout)
+    if "preds" in box:
+        return box["preds"], None
+    return None, box.get("error") or status
