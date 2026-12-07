@@ -20,6 +20,7 @@ from halo.environments.episodes.episode_keys import (
     SANDBOX_FAULT_KEY,
 )
 from halo.environments.episodes.episode_scoring import REWARD_PENDING_KEY, EpisodeGrade, EpisodeScoringMixin
+from halo.environments.episodes.length_penalty import LinearLengthPenaltyMixin
 from halo.environments.episodes.messages import EnvStep, Message, StepOutcome, Trajectory, engine_view
 from halo.environments.episodes.reasoning_effort import REASONING_BUDGET_KEY, REASONING_PRICE_KEY, EffortProfilesMixin
 from halo.environments.episodes.turn_recovery import (
@@ -66,7 +67,14 @@ def build_action_message(action: str, context: dict[str, Any] | None, max_tool_c
     )
 
 
-class EnvironmentBase(ToolCallAccountingMixin, TurnRecoveryMixin, EffortProfilesMixin, EpisodeScoringMixin, ABC):
+class EnvironmentBase(
+    ToolCallAccountingMixin,
+    TurnRecoveryMixin,
+    EffortProfilesMixin,
+    LinearLengthPenaltyMixin,
+    EpisodeScoringMixin,
+    ABC,
+):
     """A multi-turn GRPO environment; subclasses implement ``_reset_single``, ``_step_single`` and ``_grade_episode``.
     One instance serves concurrent episodes, so per-episode state lives on the trajectory, never on the instance."""
 
@@ -101,6 +109,11 @@ class EnvironmentBase(ToolCallAccountingMixin, TurnRecoveryMixin, EffortProfiles
         tool_success_reward: float | None = None,
         tool_error_penalty: float | None = None,
         tool_reward_cap: float | None = None,
+        length_penalty_weight: float = 0.0,
+        length_penalty_target_tokens: int = 0,
+        length_penalty_max_tokens: int | None = None,
+        length_penalty_correct_only: bool = True,
+        length_penalty_min_objective: float = 0.5,
         reward_terms: Sequence[RewardTerm | Mapping[str, Any]] | None = None,
         **kwargs,
     ):
@@ -126,6 +139,13 @@ class EnvironmentBase(ToolCallAccountingMixin, TurnRecoveryMixin, EffortProfiles
             self.requires_answer = requires_answer
         self._init_tool_pricing(tool_success_reward, tool_error_penalty, tool_reward_cap)
         self._init_effort_profiles(reasoning_effort, reasoning_effort_profiles)
+        self._init_length_penalty(
+            length_penalty_weight=length_penalty_weight,
+            length_penalty_target_tokens=length_penalty_target_tokens,
+            length_penalty_max_tokens=length_penalty_max_tokens,
+            length_penalty_correct_only=length_penalty_correct_only,
+            length_penalty_min_objective=length_penalty_min_objective,
+        )
         self._init_rewards(reward_terms)
         if kwargs:
             raise TypeError(

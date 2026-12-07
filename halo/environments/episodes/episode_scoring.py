@@ -185,7 +185,7 @@ class EpisodeScoringMixin:
             )
         components = {component_key(_TURN_SHAPING_COMPONENT): trajectory.total_reward}
         declared = self.shaping_components()
-        for shaping in (self._episode_shaping(trajectory), grade.shaping):
+        for shaping in (self._episode_shaping(trajectory), grade.shaping, self._grade_shaping(trajectory, grade)):
             for name, value in shaping.items():
                 if name not in declared:
                     raise ValueError(
@@ -207,6 +207,10 @@ class EpisodeScoringMixin:
 
     def _episode_shaping(self, trajectory: Trajectory) -> dict[str, float]:
         """The protocol's episode-level shaping terms by bare name."""
+        return {}
+
+    def _grade_shaping(self, trajectory: Trajectory, grade: EpisodeGrade) -> dict[str, float]:
+        """Post-grade episode shaping terms (e.g. objective-gated length penalty) by bare name."""
         return {}
 
     @staticmethod

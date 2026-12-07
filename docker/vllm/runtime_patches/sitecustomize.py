@@ -18,6 +18,8 @@ _PATCHES = {
     "vllm.model_executor.layers.fused_moe.routed_experts": "halo_runtime_whole_bank_load",
     "vllm.model_executor.models.utils": "halo_runtime_tie_scan_memo",
     "vllm.model_executor.model_loader.reload.layerwise": "halo_runtime_layerwise_in_place",
+    "vllm.entrypoints.openai.chat_completion.protocol": "halo_runtime_flat_top_logprobs",
+    "vllm.entrypoints.openai.chat_completion.serving": "halo_runtime_flat_top_logprobs",
 }
 
 
