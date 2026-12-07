@@ -28,6 +28,7 @@ from halo.weight_sync.clients import base as client_base
 from halo.weight_sync.clients import sglang as sglang_client
 from halo.weight_sync.clients import vllm as vllm_client
 from halo.weight_sync.clients.base import WeightSyncClientBase
+from halo.weight_sync.clients.server_calls import AsyncCall
 from halo.weight_sync.clients.sglang import SGLangWeightSyncClient
 from halo.weight_sync.clients.vllm import VLLMWeightSyncClient
 from halo.weight_sync.transport import rendezvous
@@ -38,6 +39,8 @@ GOLDEN_PATH = Path(__file__).with_suffix(".json")
 # Small enough that the dense and MoE payloads stream in several chunks.
 CHUNK_BYTES = 4096
 DEVICE = "cpu"
+# Far above a fake engine's answer, which comes at once.
+_DECLARE_SETTLE_S = 10.0
 # A request's retry policy is spelled as the fields it sets away from these.
 _RETRY_DEFAULTS = Retry()
 _RETRY_FIELDS = tuple(inspect.signature(Retry).parameters)
@@ -453,6 +456,14 @@ class Driver:
             yield
 
 
+def _settled_declares(calls: list[AsyncCall]) -> None:
+    """A chunk whose reply the client awaits only at the next declare is still in flight when its step returns; the
+    fake engine answers at once, so joining it records the request in the step that declared it."""
+    for call in calls:
+        if call.name == "/update_weights":
+            call.join(_DECLARE_SETTLE_S)
+
+
 def scenario_record(engine_key: str, scenario: Scenario) -> list[dict]:
     """Run ``scenario``: one record per step with its outcome, requests, transport events and at-exit hooks held."""
     engine = ENGINES[engine_key]
@@ -461,16 +472,24 @@ def scenario_record(engine_key: str, scenario: Scenario) -> list[dict]:
     transport = _Transport(scenario.formation, driver.engine_asked_to_join)
     recorder = _RequestRecorder()
     scenario.script(engine, server)
+    started: list[AsyncCall] = []
+    start_call = AsyncCall.__init__
+
+    def tracked(call: AsyncCall, *args, **kwargs) -> None:
+        start_call(call, *args, **kwargs)
+        started.append(call)
+
     record = []
     try:
-        with driver.process(transport), recorder.recording():
+        with driver.process(transport), recorder.recording(), patch.object(AsyncCall, "__init__", tracked):
             for step in scenario.steps:
-                first_call, first_event = len(recorder.calls), len(transport.events)
+                first_call, first_event, first_started = len(recorder.calls), len(transport.events), len(started)
                 try:
                     getattr(driver, step)()
                     outcome = "ok"
                 except Exception as error:
                     outcome = type(error).__name__
+                _settled_declares(started[first_started:])
                 calls = range(first_call, len(recorder.calls))
                 record.append(
                     {

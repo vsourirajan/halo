@@ -636,5 +636,89 @@ def test_four_servers_cost_one_servers_wait_at_every_step_of_a_push(rig, engine)
     )
 
 
+def _one_param_per_chunk(monkeypatch) -> None:
+    monkeypatch.setattr("halo.weight_sync.pool.WEIGHT_SYNC_CHUNK_BYTES", 128 * 4)
+
+
+def _hold_the_second_declare(server) -> list:
+    """Hold ``server``'s reply to its second non-empty vLLM declare, and every later one, until released."""
+    answer = server.answer
+    declares: list = []
+
+    def holding(method, path, body):
+        if path == "/update_weights" and body["update_info"]["names"]:
+            declares.append(body["update_info"]["names"])
+            if len(declares) == 2:
+                server.hold.add(path)
+        return answer(method, path, body)
+
+    server.answer = holding
+    return declares
+
+
+def test_a_vllm_group_gathers_the_next_chunk_while_its_servers_load_this_one(rig, monkeypatch):
+    """After the first chunk lands, a server still loading chunk k holds back the declare of chunk k+1, not its
+    gather; the first chunk is awaited at once, so its failure stays replayable."""
+    _one_param_per_chunk(monkeypatch)
+    pool, servers, ring = rig("vllm", [1, 1])
+    pool.init_communicator("cpu")
+    declares = _hold_the_second_declare(servers[1])
+    gathered: list[str] = []
+
+    def push() -> None:
+        for name in ("w0", "w1", "w2", "w3"):
+            pool.update_named_param(name, torch.zeros(128, dtype=torch.float32))
+            gathered.append(name)
+        pool.finish_weight_update()
+
+    pusher = threading.Thread(target=push, daemon=True)
+    pusher.start()
+    deadline = time.monotonic() + 30
+    while len(declares) < 2 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    time.sleep(0.5)
+
+    assert gathered == ["w0", "w1", "w2"], f"the gather behind the second chunk waited on its landing: {gathered}"
+    assert ring.chunks == [["w0"], ["w1"]], "the third chunk was declared while a server still loaded the second"
+    assert servers[0].count("POST /update_weights") == 2
+    servers[1].release()
+    pusher.join(30)
+    assert not pusher.is_alive()
+    assert ring.chunks == [["w0"], ["w1"], ["w2"], ["w3"]]
+    assert not any(server.paused for server in servers)
+
+
+def test_a_vllm_group_chunk_rejected_after_one_landed_leaves_every_server_paused(rig, monkeypatch):
+    _one_param_per_chunk(monkeypatch)
+    pool, servers, ring = rig("vllm", [1, 1])
+    pool.init_communicator("cpu")
+    servers[1].replies["/update_weights"] = deque([200, 500])
+
+    with pytest.raises(RuntimeError, match="failed mid-stream"):
+        _push(pool, 3)
+
+    assert ring.chunks == [["w0"], ["w1"]], "a chunk was declared after a server rejected the one before it"
+    assert all(server.paused for server in servers), "a server was resumed with a half-updated model"
+    assert all(server.count("POST /resume") == 0 for server in servers)
+    assert all(member._unusable_reason for member in pool.group._members)
+
+
+def test_a_vllm_group_abort_with_a_chunk_on_the_wire_logs_the_servers_rejection(rig, monkeypatch, caplog):
+    """An abort for the trainer's own failure still reports why a server refused the chunk it was loading."""
+    _one_param_per_chunk(monkeypatch)
+    pool, servers, _ = rig("vllm", [1, 1])
+    pool.init_communicator("cpu")
+    servers[1].replies["/update_weights"] = deque([200, 500])
+    servers[1].delay_s["/update_weights"] = 0.3
+    for name in ("w0", "w1", "w2"):
+        pool.update_named_param(name, torch.zeros(128, dtype=torch.float32))
+
+    with caplog.at_level(logging.ERROR, logger="halo.weight_sync.group"):
+        pool.abort_weight_update()
+
+    assert "rejected the chunk on the wire" in caplog.text and servers[1].url in caplog.text, caplog.text
+    assert all(server.paused for server in servers), "an engine holding a half-written model was resumed"
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

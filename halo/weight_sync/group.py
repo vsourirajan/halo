@@ -112,6 +112,8 @@ class WeightSyncGroup(UpdateStream):
 
     def abort_weight_update(self) -> None:
         self.drain_param_buffer()
+        self._landing = None
+        self._report_unread_replies()
         if not self._update_open:
             return
         self._update_open = False
@@ -318,19 +320,52 @@ class WeightSyncGroup(UpdateStream):
         self._require_all(self._run_on_members(lambda member: member.open_update_session()), "reopen its session")
         return lost
 
-    def _broadcast_chunk(self, chunk: list[tuple[str, torch.Tensor]], final: bool) -> None:
+    def _broadcast_chunk(self, chunk: list[tuple[str, torch.Tensor]], final: bool) -> Callable[[], None] | None:
         """Declare ``chunk`` on every server and broadcast it once. From the first declare on a failure is global. The
         send runs on its own thread, as a server that refused its declare would otherwise leave the trainer blocked in
-        a broadcast that cannot finish until its deadline."""
+        a broadcast that cannot finish until its deadline. Under the leader's ``OVERLAPS_CHUNK_LANDING`` a chunk after
+        one that landed, the last aside, returns once broadcast with the wait for the servers' replies, so the trainer
+        gathers the next chunk while the servers load this one."""
         self.leader.prepare_chunk_send(chunk)
         declared: list[AsyncCall] = []
         try:
             for member in self._members:
                 declared.append(member.declare_chunk(chunk, final))
             sent = AsyncCall(partial(self._send_on_leader, chunk), name="the group's broadcast")
+            if self.leader.OVERLAPS_CHUNK_LANDING and not final and self._chunks_sent:
+                wait_for_calls([*declared, sent], timeout=CHUNK_SYNC_TIMEOUT_S, until=[sent])
+                self._unread_replies = declared
+                return self._await_unread_replies
             wait_for_calls([*declared, sent], timeout=CHUNK_SYNC_TIMEOUT_S)
         except BaseException as e:
             self._fail_group(e, declared)
+        return None
+
+    def _await_unread_replies(self) -> None:
+        declared, self._unread_replies = self._unread_replies, []
+        try:
+            wait_for_calls(declared, timeout=CHUNK_SYNC_TIMEOUT_S)
+        except BaseException as e:
+            self._fail_group(e, declared)
+
+    def _reset_buffer_state(self) -> None:
+        super()._reset_buffer_state()
+        # The declares of the chunk on the wire, whose replies the next declare or the close reads.
+        self._unread_replies: list[AsyncCall] = []
+
+    def _report_unread_replies(self) -> None:
+        """The chunk on the wire when a sync aborts may carry a server's own rejection, which is logged, as the caller
+        is already raising its own failure."""
+        declared, self._unread_replies = self._unread_replies, []
+        if not declared:
+            return
+        for member, call in zip(self._members, declared, strict=True):
+            wait_announced(call, member.base_url, "its reply to the chunk on the wire", SERVER_ERROR_GRACE_S)
+            if call.error is not None:
+                logger.error(
+                    f"{self.BACKEND_NAME} server {member.base_url} rejected the chunk on the wire when the sync "
+                    f"aborted: {type(call.error).__name__}: {call.error}"
+                )
 
     def _send_on_leader(self, chunk: list[tuple[str, torch.Tensor]]) -> None:
         device = self.leader.sync_device
@@ -384,6 +419,7 @@ class WeightSyncGroup(UpdateStream):
             member.mark_unusable_after(self._chunks_sent)
 
     def _finish_engine_update(self, tail: list[tuple[str, torch.Tensor]]) -> None:
+        self._await_landing()
         self._transmit_chunk(tail, final=True)
         self.leader.release_send_buffers()
         self._require_all(

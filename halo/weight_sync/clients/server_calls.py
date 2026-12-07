@@ -88,17 +88,19 @@ class AsyncCall:
         return self
 
 
-def wait_for_calls(calls: list[AsyncCall], timeout: float) -> None:
-    """Block until every call returned, raising as soon as one fails. Polled, as the halves of a group formation
-    complete only together and a serial join would park once the other side failed."""
+def wait_for_calls(calls: list[AsyncCall], timeout: float, *, until: list[AsyncCall] | None = None) -> None:
+    """Block until every call in ``until`` (default ``calls``) returned, raising as soon as any of ``calls`` fails.
+    Polled, as the halves of a group formation complete only together and a serial join would park once the other side
+    failed."""
+    awaited = calls if until is None else until
     deadline = time.monotonic() + timeout
     while True:
         for call in calls:
             if call.error is not None:
                 raise call.error
-        if not any(call.is_alive() for call in calls):
+        if not any(call.is_alive() for call in awaited):
             return
         if time.monotonic() > deadline:
-            blocked = ", ".join(call.name for call in calls if call.is_alive())
+            blocked = ", ".join(call.name for call in awaited if call.is_alive())
             raise TimeoutError(f"Weight-transfer setup still blocked after {timeout:.0f}s: {blocked}")
         time.sleep(_POLL_PERIOD_S)

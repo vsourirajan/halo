@@ -209,6 +209,9 @@ class WeightSyncClientBase(UpdateStream, ABC):
     LAUNCH_FACTS: Mapping[str, tuple[str, ...]]
     # How this engine's chunks are staged for its broadcast.
     CHUNK_STAGER: type[ChunkStager]
+    # A chunk's reply is awaited only before the next declare or the close, so the trainer gathers the next chunk while
+    # the engine loads this one; the engine still takes one declare at a time.
+    OVERLAPS_CHUNK_LANDING = False
     # Route that flushes the engine's caches of the old weights where its final chunk carries no flag for it.
     CACHE_FLUSH_ENDPOINT: str | None = None
     # What an update interrupted mid-stream leaves the engine holding, quoted in the refusal.
@@ -668,6 +671,8 @@ class WeightSyncClientBase(UpdateStream, ABC):
         out there is no state to return to, so the engine stays paused (:meth:`_mark_unusable`)."""
         self.drain_param_buffer()
         self.release_chunk_staging()
+        self._landing = None
+        self._report_unread_reply()
         if not self._update_open:
             return
         if self.can_replay_sync:
@@ -833,15 +838,49 @@ class WeightSyncClientBase(UpdateStream, ABC):
         except Exception as e:  # a paused server wedges later rollouts, but so does raising
             logger.warning(f"Failed to resume paused {self.BACKEND_NAME} server {context}: {e}")
 
-    def _broadcast_chunk(self, chunk: list[tuple[str, torch.Tensor]], final: bool) -> None:
-        """Declare and broadcast one chunk, returning once the engine has it; ``final`` marks the last."""
+    def _broadcast_chunk(self, chunk: list[tuple[str, torch.Tensor]], final: bool) -> Callable[[], None] | None:
+        """Declare and broadcast one chunk; under :attr:`OVERLAPS_CHUNK_LANDING` a chunk after one that landed, the last
+        aside, returns the wait for the engine's reply, so the trainer gathers the next chunk while the engine loads
+        this one."""
         self.prepare_chunk_send(chunk)
         declared = self.declare_chunk(chunk, final)
         try:
             self.send_chunk(chunk)
+        except Exception as e:
+            self._fail_chunk(e, declared)
+        if self.OVERLAPS_CHUNK_LANDING and not final and self._chunks_sent:
+            self._unread_reply = declared
+            return self._await_unread_reply
+        self._await_chunk_reply(declared)
+        return None
+
+    def _await_unread_reply(self) -> None:
+        declared, self._unread_reply = self._unread_reply, None
+        self._await_chunk_reply(declared)
+
+    def _reset_buffer_state(self) -> None:
+        super()._reset_buffer_state()
+        # The declare of the chunk on the wire, whose reply the next declare or the close reads.
+        self._unread_reply: AsyncCall | None = None
+
+    def _await_chunk_reply(self, declared: AsyncCall) -> None:
+        try:
             declared.wait(timeout=CHUNK_SYNC_TIMEOUT_S)
         except Exception as e:
             self._fail_chunk(e, declared)
+
+    def _report_unread_reply(self) -> None:
+        """The chunk on the wire when a sync aborts may carry the engine's own rejection, which is logged, as the
+        caller is already raising its own failure."""
+        declared, self._unread_reply = self._unread_reply, None
+        if declared is None:
+            return
+        wait_announced(declared, self.base_url, "its reply to the chunk on the wire", SERVER_ERROR_GRACE_S)
+        if declared.error is not None:
+            logger.error(
+                f"{self.BACKEND_NAME} server {self.base_url} rejected the chunk on the wire when the sync aborted: "
+                f"{type(declared.error).__name__}: {declared.error}"
+            )
 
     def _raise_if_server_failed(self, error: Exception, server_call: AsyncCall, hint: str = "") -> None:
         """Raise ``error`` naming the server's own failure, which sits on an unjoined thread, when it recorded one."""
@@ -915,6 +954,7 @@ class WeightSyncClientBase(UpdateStream, ABC):
     def _finish_engine_update(self, tail: list[tuple[str, torch.Tensor]]) -> None:
         """Send ``tail`` and close the update; the resume follows."""
         try:
+            self._await_landing()
             self._transmit_chunk(tail, final=True)
             self.release_send_buffers()
             self.end_engine_update(flushed=bool(tail))

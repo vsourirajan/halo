@@ -168,6 +168,84 @@ def test_a_chunk_waits_on_its_update_rpc_for_the_configured_chunk_deadline(serve
     assert deadlines == [("rpc", 1234.0), ("wait", 1234.0)], deadlines
 
 
+def _record_chunk_rpcs(client, monkeypatch, events: list) -> None:
+    real_start = client._start_collective_rpc
+
+    def start(path, *, timeout, json):
+        call = real_start(path, timeout=timeout, json=json)
+        if path == "/update_weights":
+            names = json["update_info"]["names"]
+            events.append(("declare", names))
+            real_wait = call.wait
+            call.wait = lambda timeout: events.append(("reply", names)) or real_wait(timeout)
+        return call
+
+    monkeypatch.setattr(client, "_start_collective_rpc", start)
+
+
+def test_a_chunk_lands_while_the_next_one_is_gathered_and_before_it_is_declared(server, client, monkeypatch):
+    """After the first chunk lands, the trainer gathers chunk k+1 while the engine loads chunk k, and the engine never
+    holds two declares: the reply to k is awaited after k+1 is buffered and before it is declared, and the close
+    awaits the last landing. The first chunk is awaited at once, so its failure stays replayable."""
+    monkeypatch.setattr(wsc, "broadcast_packed", _no_op_producer)
+    monkeypatch.setattr(client_base, "WEIGHT_SYNC_CHUNK_BYTES", 16)
+    events: list = []
+    _record_chunk_rpcs(client, monkeypatch, events)
+    real_end = client.end_engine_update
+    monkeypatch.setattr(client, "end_engine_update", lambda **kw: events.append(("close",)) or real_end(**kw))
+
+    for name in ("w0", "w1", "w2", "w3"):
+        events.append(("gather", name))
+        client.update_named_param(name, torch.zeros(4, dtype=torch.float32))
+    client.finish_weight_update()
+
+    assert events == [
+        ("gather", "w0"),
+        ("gather", "w1"),
+        ("declare", ["w0"]),
+        ("reply", ["w0"]),
+        ("gather", "w2"),
+        ("declare", ["w1"]),
+        ("gather", "w3"),
+        ("reply", ["w1"]),
+        ("declare", ["w2"]),
+        ("reply", ["w2"]),
+        ("declare", ["w3"]),
+        ("reply", ["w3"]),
+        ("close",),
+    ], events
+
+
+def test_a_chunk_the_engine_rejects_after_one_landed_leaves_the_engine_paused(server, client, monkeypatch):
+    """A rejection read only at the next declare still ends the sync loudly: nothing more is declared, the session
+    closes, and the engine, partly rewritten, stays paused."""
+    monkeypatch.setattr(wsc, "broadcast_packed", _no_op_producer)
+    monkeypatch.setattr(client_base, "WEIGHT_SYNC_CHUNK_BYTES", 16)
+    server.replies["/update_weights"] = deque([200, 500])
+
+    with pytest.raises(Exception, match="500"):
+        push(client, [(name, torch.zeros(4, dtype=torch.float32)) for name in ("w0", "w1", "w2")])
+
+    assert server.count("POST /update_weights") == 2
+    assert server.count("POST /resume") == 0
+    assert server.update_open is False, "the reload phase was left open behind the rejected chunk"
+    assert client._unusable_reason is not None
+
+
+def test_an_abort_with_a_chunk_on_the_wire_logs_the_engines_rejection(server, client, monkeypatch, caplog):
+    """An abort for the trainer's own failure still reports why the engine refused the chunk it was loading."""
+    monkeypatch.setattr(wsc, "broadcast_packed", _no_op_producer)
+    monkeypatch.setattr(client_base, "WEIGHT_SYNC_CHUNK_BYTES", 16)
+    server.replies["/update_weights"] = deque([200, 500])
+    for name in ("w0", "w1", "w2"):
+        client.update_named_param(name, torch.zeros(4, dtype=torch.float32))
+
+    with caplog.at_level(logging.ERROR, logger=client_base.__name__):
+        client.abort_weight_update()
+
+    assert "rejected the chunk on the wire" in caplog.text and "500" in caplog.text, caplog.text
+
+
 def test_lost_pause_reply_still_resumes_the_server(server, client, monkeypatch):
     monkeypatch.setattr(wsc, "broadcast_packed", _no_op_producer)
     server.status["/pause"] = 500
@@ -270,7 +348,9 @@ def test_a_mid_stream_abort_leaves_the_engine_paused_and_refuses_the_next_sync(s
 
     server.status["/update_weights"] = 500
     with pytest.raises(requests.exceptions.HTTPError, match="500"):
-        client.update_named_param("c", torch.zeros(512, dtype=torch.bfloat16))
+        # b goes out as c is buffered, and its rejection is read before c is declared.
+        for name in ("c", "d"):
+            client.update_named_param(name, torch.zeros(512, dtype=torch.bfloat16))
     client.abort_weight_update()
 
     assert server.count("POST /resume") == 0, "an engine holding a half-written model was resumed"

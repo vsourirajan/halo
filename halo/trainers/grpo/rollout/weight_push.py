@@ -4,13 +4,16 @@ and the dense shards, and the forwarding rank streams them under hub names, PEFT
 from __future__ import annotations
 
 import logging
+import math
 from collections import deque
 from collections.abc import Iterable, Iterator
 from functools import partial
 from typing import Protocol
 
 import torch
+import torch.distributed as dist
 from accelerate.utils import is_peft_model
+from torch.distributed.tensor import DTensor, Shard
 from transformers.core_model_loading import rename_source_key
 
 from halo.checkpoint.hub_layout import export_conversions, reversed_export_transforms, revert_conversions
@@ -20,7 +23,7 @@ from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase, nam
 from halo.distributed.fsdp import reshard_fsdp2_modules
 from halo.distributed.lora_fold import lora_folded_data
 from halo.distributed.tensor_parallel.plain_params import hand_sliced_suffixes, iter_hand_sliced_full
-from halo.env import env_flag, weight_sync_gather_ahead
+from halo.env import env_flag, weight_sync_dense_gather_mb, weight_sync_gather_ahead
 from halo.model_loading.dtype import has_packed_quantized_params
 from halo.models.attention.gpt_oss_sinks import SinksPolicy, neutralized_gpt_oss_sinks, stamped_sinks_policy
 from halo.models.fp8_rollout import Fp8RolloutPlan, RolloutWeightPrecision, fp8_rollout_refusal
@@ -542,25 +545,92 @@ def _send_engine_loaded_buffers(ep_layers: dict[str, EPMoELayerBase], forwarder:
                 forwarder.send(f"{layer_name}.{attr}", data)
 
 
+def _shard0_rows(rows: int, world: int) -> list[int]:
+    """Each rank's rows of a ``Shard(0)`` dimension, as ``torch.chunk`` cuts it."""
+    step = -(-rows // world)
+    return [max(0, min(step, rows - rank * step)) for rank in range(world)]
+
+
+def _coalesces(data: torch.Tensor) -> bool:
+    return (
+        isinstance(data, DTensor)
+        and data.ndim > 0
+        and data.device_mesh.ndim == 1
+        and tuple(data.placements) == (Shard(0),)
+    )
+
+
+def _gather_shard0(group: list[tuple[str, DTensor]], *, keep: bool) -> list[tuple[str, torch.Tensor]]:
+    """COLLECTIVE over the group's one mesh: every member's local rows as bytes, each padded to its widest rank's, in
+    one all-gather; each full tensor is then cut back out of the per-rank pieces in rank order, as ``full_tensor``
+    assembles it. ``keep=False`` joins the gather and returns nothing."""
+    world = group[0][1].device_mesh.size()
+    rows = [_shard0_rows(data.shape[0], world) for _, data in group]
+    row_bytes = [math.prod(data.shape[1:]) * data.element_size() for _, data in group]
+    widths = [max(counts) * width for counts, width in zip(rows, row_bytes, strict=True)]
+    parts = []
+    for (_, data), width in zip(group, widths, strict=True):
+        local = data.to_local().detach().contiguous().view(-1).view(torch.uint8)
+        parts.append(local)
+        if local.numel() < width:
+            parts.append(local.new_empty(width - local.numel()))
+    send = torch.cat(parts)
+    received = send.new_empty(world * send.numel())
+    dist.all_gather_into_tensor(received, send, group=group[0][1].device_mesh.get_group())
+    if not keep:
+        return []
+    received = received.view(world, -1)
+    gathered, offset = [], 0
+    for (name, data), counts, width, row in zip(group, rows, widths, row_bytes, strict=True):
+        pieces = [received[rank, offset : offset + counts[rank] * row] for rank in range(world)]
+        gathered.append((name, torch.cat(pieces).view(data.dtype).view(data.shape)))
+        offset += width
+    return gathered
+
+
 def _send_dense_weights(
     model: torch.nn.Module,
     ep_layers: dict[str, EPMoELayerBase],
     forwarder: _HubForwarder | None,
     folds: LoraFolds,
 ) -> None:
-    """COLLECTIVE. One ``full_tensor()`` over FSDP2 DP and TP, the hand-sliced TP shards through their own drain;
-    refuses a PEFT fold target the push did not send."""
+    """COLLECTIVE. Consecutive ``Shard(0)`` parameters of one mesh go up to ``HALO_WEIGHT_SYNC_DENSE_GATHER_MB`` per
+    all-gather (``0`` gathers each alone), any other through one ``full_tensor()`` over FSDP2 DP and TP, the
+    hand-sliced TP shards through their own drain; refuses a PEFT fold target the push did not send."""
     folded: set[int] = set()
-    # Stream gather→send→drop (a dict = full dense copy/rank: OOM at 70B+); param order keeps collectives in step.
+    budget = weight_sync_dense_gather_mb() * 2**20
+    pending: list[tuple[str, DTensor]] = []
+    pending_bytes = 0
+
+    def drain() -> None:
+        nonlocal pending_bytes
+        for name, data in _gather_shard0(pending, keep=forwarder is not None):
+            forwarder.send(name, data)
+        pending.clear()
+        pending_bytes = 0
+
+    # Param order keeps collectives in step; at most one group's full tensors are alive at once.
     for name, param in _dense_params(model, ep_layers):
         if id(param) in folds:
             folded.add(id(param))
-        data = materialize_dtensor(lora_folded_data(param, folds))
+        data = lora_folded_data(param, folds)
+        if budget and _coalesces(data):
+            if pending and data.device_mesh != pending[0][1].device_mesh:
+                drain()
+            pending.append((name, data))
+            pending_bytes += data.numel() * data.element_size()
+            if pending_bytes >= budget:
+                drain()
+            continue
+        if pending:
+            drain()
+        data = materialize_dtensor(data)
         if forwarder is not None:
             # An unfolded param aliases the live weight; the client snapshots it, so no clone.
             forwarder.send(name, data)
-        # Dropped before the next gather, so two full tensors are never alive at once.
         del data
+    if pending:
+        drain()
     _reject_unpushed_folds(model, folds, folded)
 
     for name, full_tensor in iter_hand_sliced_full(model):

@@ -123,6 +123,21 @@ def weight_sync_gather_ahead() -> int:
     return env_non_negative_int("HALO_WEIGHT_SYNC_GATHER_AHEAD", 1)
 
 
+def weight_sync_dense_gather_mb() -> int:
+    """MiB of sharded dense parameters the RL weight sync gathers in one all-gather; ``0`` gathers each alone."""
+    return env_non_negative_int("HALO_WEIGHT_SYNC_DENSE_GATHER_MB", 256)
+
+
+def uses_prefetch_submit_first() -> bool:
+    """Whether a prefetching environmental-GRPO step submits its round before it waits on the oldest one."""
+    return env_flag("HALO_PREFETCH_SUBMIT_FIRST", True)
+
+
+def weight_sync_sends_in_background() -> bool:
+    """Whether a vLLM per-server weight sync sends a chunk after the first while the trainer gathers the next."""
+    return env_flag("HALO_WEIGHT_SYNC_BACKGROUND_SEND", True)
+
+
 def watchdog_bounded_seconds() -> float:
     """Longest a rank may block in one rollout call, since every peer waits at the next collective."""
     return nccl_timeout().total_seconds() * WATCHDOG_WARN_FRACTION

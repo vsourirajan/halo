@@ -3,7 +3,7 @@ buffer and the open, send and close of an update, over the engine steps a subcla
 
 import logging
 from abc import ABC, abstractmethod
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 
 import torch
 
@@ -32,12 +32,15 @@ class UpdateStream(ABC):
         """Quiesce the engine(s) and open their update; a failure leaves nothing paused and the sync replayable."""
 
     @abstractmethod
-    def _broadcast_chunk(self, chunk: list[tuple[str, torch.Tensor]], final: bool) -> None:
-        """Declare and broadcast one chunk, returning once the engine(s) have it; ``final`` marks the last."""
+    def _broadcast_chunk(self, chunk: list[tuple[str, torch.Tensor]], final: bool) -> Callable[[], None] | None:
+        """Declare and broadcast one chunk; ``final`` marks the last. ``None`` once the engine(s) have it, else the wait
+        for its landing, which runs before the next chunk is declared and before the close. Only a chunk after one that
+        landed may return a wait, as its failure then leaves the engine unusable, which a replay never repairs."""
 
     @abstractmethod
     def _finish_engine_update(self, tail: list[tuple[str, torch.Tensor]]) -> None:
-        """Send ``tail`` (possibly empty) as the final chunk and end the update's session."""
+        """Await the last chunk's landing, send ``tail`` (possibly empty) as the final chunk and end the update's
+        session."""
 
     @abstractmethod
     def _mark_unusable(self) -> None:
@@ -108,6 +111,24 @@ class UpdateStream(ABC):
         self._param_buffer = held
         self._buffered_bytes = sum(snapshot.nbytes for _, snapshot in held)
 
+    def take_chunk(self) -> tuple[list[tuple[str, torch.Tensor]], torch.cuda.Event | None]:
+        """Remove what :meth:`flush_chunk` would send from the buffer, with the event its copies complete on, for
+        :meth:`send_taken_chunk` on another thread; an incomplete co-load group stays buffered."""
+        chunk, held = split_co_loaded(self._param_buffer, self._co_load_groups)
+        if chunk:
+            self._param_buffer = held
+            self._buffered_bytes = sum(snapshot.nbytes for _, snapshot in held)
+        return chunk, self._snapshot_event
+
+    def send_taken_chunk(self, chunk: list[tuple[str, torch.Tensor]], event: torch.cuda.Event | None) -> None:
+        """Send a chunk :meth:`take_chunk` removed into the open update. Not replayable, so only once a chunk is on the
+        wire."""
+        if self.can_replay_sync:
+            raise RuntimeError("a taken chunk cannot be the update's first, whose failure must stay replayable")
+        if event is not None:
+            event.synchronize()
+        self._transmit_chunk(chunk)
+
     def finish_weight_update(self) -> None:
         """Send the tail chunk, close the update and resume the engine(s); no-op if nothing was buffered."""
         if not self._param_buffer and not self._update_open:
@@ -134,6 +155,8 @@ class UpdateStream(ABC):
         # Non-zero means the engine is partly rewritten.
         self._chunks_sent = 0
         self._snapshot_event: torch.cuda.Event | None = None
+        # The wait for the last chunk's landing, which the next declare or the close runs first.
+        self._landing: Callable[[], None] | None = None
 
     def _open_update(self) -> None:
         if self._update_open:
@@ -146,17 +169,24 @@ class UpdateStream(ABC):
         self._update_open = True
 
     def _transmit_chunk(self, chunk: list[tuple[str, torch.Tensor]], final: bool = False) -> None:
-        """Put one chunk on the wire, counting it and disowning the engine when it fails mid-update."""
+        """Put one chunk on the wire, counting it and disowning the engine when it, or the landing of the chunk before
+        it, fails mid-update."""
         if not chunk:
             return
         try:
-            self._broadcast_chunk(chunk, final)
+            self._await_landing()
+            self._landing = self._broadcast_chunk(chunk, final)
         except BaseException:
             # Marked before the close's finally would resume the engine.
             if self._chunks_sent:
                 self._mark_unusable()
             raise
         self._chunks_sent += 1
+
+    def _await_landing(self) -> None:
+        landing, self._landing = self._landing, None
+        if landing is not None:
+            landing()
 
     def _close_update(self, tail: list[tuple[str, torch.Tensor]]) -> None:
         """Send the final chunk, close the update and resume, whatever the tail does. ``_chunks_sent`` stays, so a

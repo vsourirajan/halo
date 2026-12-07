@@ -16,14 +16,14 @@ def _graded(acquisitions: list, depth: int, hits: int) -> tuple[dict[str, bool],
     and grade it at ``depth``."""
     outcomes = iter(acquisitions)
     trainer = types.SimpleNamespace(
-        _acquire_prefetched_round=lambda: next(outcomes),
+        _acquire_prefetched_round=lambda prompts, contexts: next(outcomes),
         _prefetch_enabled=True,
         async_config=types.SimpleNamespace(prefetch_depth=depth),
         state=types.SimpleNamespace(log_history=[]),
     )
     acquired = record_prefetch_acquisitions(trainer)
     for _ in acquisitions:
-        trainer._acquire_prefetched_round()
+        trainer._acquire_prefetched_round(["p"], [None])
         trainer.state.log_history.append({LOGRATIO_MEAN_KEY: 0.01, "async/prefetch_hits": hits})
     checks: dict[str, bool] = {}
     record_prefetch(trainer, checks, {}, acquired, depth)

@@ -27,6 +27,7 @@ from halo.trainers.grpo.early_stop import GRPOEarlyStopCallback
 from halo.trainers.grpo.environmental.async_rollouts import AsyncRolloutMixin
 from halo.trainers.grpo.environmental.rollout_metrics import RolloutMetricsMixin
 from halo.trainers.grpo.environmental.step_batch import BatchBuildFence, StepBatchMixin
+from halo.trainers.grpo.environmental.task_sampling import TaskReplayMixin
 from halo.trainers.grpo.environmental.trainer import DistributedAsyncEnvironmentalGRPOTrainer as _T
 from halo.trainers.grpo.phase_timing import PhaseTimedMixin
 from halo.trainers.loop.checkpointing import CheckpointingMixin
@@ -71,6 +72,7 @@ class _Host(AsyncRolloutMixin, StepBatchMixin, RolloutMetricsMixin, Checkpointin
         self.state = types.SimpleNamespace(global_step=0)
         self.args = types.SimpleNamespace(report_to=[])
         self._group_random_effort = False
+        self._draws_group_context = False
         self._batch_errors = BatchBuildFence()
         self._batch_errors.reject = self._counted_reject
         self.num_generations = 1
@@ -753,8 +755,9 @@ def test_a_failed_round_still_yields_one_output_in_its_place(caplog, failure, lo
 
 @pytest.mark.usefixtures("real_worker_waits")
 @pytest.mark.parametrize("depth", [1, 2])
-def test_a_run_through_the_real_worker_trains_in_submission_order_at_most_depth_rounds_in_flight(depth):
-    """Each round is released just before the step that trains it, once every younger pending round is collecting."""
+def test_a_run_through_the_real_worker_trains_in_submission_order_one_round_past_depth_in_flight(depth):
+    """Each round is released just before the step that trains it, once every younger pending round is collecting.
+    The step's own round is submitted before its wait, so one round past ``depth`` may collect at once."""
     batches = [f"b{i}" for i in range(6)]
     host = _Host(depth)
     manager = _ConcurrentManager(batches)
@@ -775,10 +778,46 @@ def test_a_run_through_the_real_worker_trains_in_submission_order_at_most_depth_
                 manager.release[f"b{k - depth}"].set()
             host.round([prompt])
         assert _trained_batches(host) == _expected_order(depth, len(batches))
-        assert manager.most_at_once == depth
+        assert depth <= manager.most_at_once <= depth + 1
     finally:
         for gate in manager.release.values():
             gate.set()
+        host._stop_prefetch_thread()
+        host._loop.close()
+
+
+@pytest.mark.usefixtures("real_worker_waits")
+def test_a_warm_step_starts_its_own_round_before_it_waits_on_the_oldest():
+    """Submitted after the wait, the engines would hold only the oldest round's slowest episodes while the trainer
+    idles; the round is still submitted after the step's sync, so it is drawn from the same weights."""
+    host = _Host(1)
+    manager = _ConcurrentManager(["b0", "b1"])
+    host._loop = asyncio.new_event_loop()
+
+    async def collect(prompts, contexts):
+        if threading.current_thread() is not host._prefetch_thread:
+            host.sync_calls.append(list(prompts))
+            return [_Rollout(f"sync:{p}") for p in prompts]
+        return await manager.collect_rollouts(prompts, contexts)
+
+    host._rollout_manager = types.SimpleNamespace(collect_rollouts=collect)
+    AsyncRolloutMixin._start_prefetch_thread(host)
+    step = threading.Thread(target=host.round, args=(["b1"],), daemon=True)
+    try:
+        host.round(["b0"])
+        step.start()
+        _wait_until(lambda: manager.collecting == {"b0", "b1"})
+        assert step.is_alive(), "the step returned before the oldest round was released"
+        manager.release["b0"].set()
+        step.join(5.0)
+        assert not step.is_alive()
+        assert _trained_batches(host) == ["b0", "b0"]
+        assert host._prefetch_inflight == 1
+    finally:
+        for gate in manager.release.values():
+            gate.set()
+        if step.ident is not None:
+            step.join(5.0)
         host._stop_prefetch_thread()
         host._loop.close()
 
@@ -898,9 +937,10 @@ def test_a_resume_restores_the_trainer_sidecars_and_a_best_model_load_does_not(m
 
 def test_the_environmental_trainer_takes_the_rollout_mixins_sidecar_hooks():
     """Listed after ``DistributedTrainerMixin``, the mixin's hooks would be shadowed by the empty defaults
-    and no checkpoint would carry the pending rounds."""
+    and no checkpoint would carry the pending rounds. The task-replay hooks ahead of them hand on to them."""
     for hook in ("_persist_trainer_sidecars", "_restore_trainer_sidecars"):
-        assert getattr(_T, hook) is getattr(AsyncRolloutMixin, hook)
+        assert getattr(_T, hook) is getattr(TaskReplayMixin, hook)
+        assert getattr(super(TaskReplayMixin, _T), hook) is getattr(AsyncRolloutMixin, hook)
 
 
 def test_resumed_rounds_are_submitted_after_the_train_begin_push():
@@ -1121,6 +1161,40 @@ def _step_events(monkeypatch, server_configs, enable_prefetch, depth=1) -> list[
 
 _PREFETCHED_STEPS = {
     1: [
+        ("submit", "b0"),
+        ("collect", "b0"),
+        ("train", "sync:b0"),
+        ("sync", 1),
+        ("submit", "b1"),
+        ("pop", "prefetch:b0"),
+        ("train", "prefetch:b0"),
+        ("sync", 2),
+        ("submit", "b2"),
+        ("pop", "prefetch:b1"),
+        ("train", "prefetch:b1"),
+    ],
+    2: [
+        ("submit", "b0"),
+        ("collect", "b0"),
+        ("train", "sync:b0"),
+        ("sync", 1),
+        ("submit", "b1"),
+        ("collect", "b1"),
+        ("train", "sync:b1"),
+        ("sync", 2),
+        ("submit", "b2"),
+        ("pop", "prefetch:b0"),
+        ("train", "prefetch:b0"),
+        ("sync", 3),
+        ("submit", "b3"),
+        ("pop", "prefetch:b1"),
+        ("train", "prefetch:b1"),
+    ],
+}
+
+# HALO_PREFETCH_SUBMIT_FIRST=0: each step submits its round once its own wait is over.
+_PREFETCHED_STEPS_AFTER_WAIT = {
+    1: [
         ("collect", "b0"),
         ("submit", "b0"),
         ("train", "sync:b0"),
@@ -1159,6 +1233,13 @@ def test_one_server_that_opts_in_steps_exactly_as_two_servers(monkeypatch, serve
     one_server = _step_events(monkeypatch, _SERVERS[servers], enable_prefetch=True, depth=depth)
     assert one_server == _step_events(monkeypatch, _SERVERS["two-servers"], enable_prefetch=None, depth=depth)
     assert one_server == _PREFETCHED_STEPS[depth]
+
+
+@pytest.mark.parametrize("depth", [1, 2])
+def test_a_step_that_does_not_submit_first_submits_after_its_wait(monkeypatch, depth):
+    monkeypatch.setenv("HALO_PREFETCH_SUBMIT_FIRST", "0")
+    events = _step_events(monkeypatch, _SERVERS["two-servers"], enable_prefetch=None, depth=depth)
+    assert events == _PREFETCHED_STEPS_AFTER_WAIT[depth]
 
 
 def test_one_server_left_unset_trains_each_round_fresh(monkeypatch):
