@@ -72,6 +72,7 @@ from halo.entrypoints.script import (
     verify_backend_on_rank0,
     with_distributed_teardown,
 )
+from halo.env import sampler_replay_dir
 from halo.environments.episodes.episode_keys import ANSWER_KEY
 from halo.environments.episodes.reasoning_effort import (
     bind_episode_effort,
@@ -103,6 +104,7 @@ from halo.runtime.collectives import barrier, combine_across_ranks
 from halo.runtime.consensus import rank0_verdict
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.grpo.environmental.environmental_rules import (
+    reject_unsupported_sampler_replay,
     reject_unsupported_sampling_mask_replay,
     reject_unsupported_score_centering,
     reject_whole_trajectory_render_of_rewritten_view,
@@ -216,6 +218,7 @@ def server_requirements(async_config: AsyncRolloutConfig, environment, model) ->
         ("a thinking cap", capped),
     )
     required_patches = resolve_weight_sync_client(async_config.rollout_backend).REQUIRED_PATCHES
+    replay_cfg = async_config.build_sampler_replay_config()
     return ServerRequirements(
         is_moe=has_routed_experts(model.config),
         sends_tools=bool(environment.get_tools_schema()) or environment.TOOLS_ARRIVE_ON_RESET,
@@ -228,6 +231,8 @@ def server_requirements(async_config: AsyncRolloutConfig, environment, model) ->
         model_types=config_model_types(model.config),
         patches=frozenset(required_patches[t] for t in config_model_types(model.config) if t in required_patches),
         llama_4_scale_start=llama_4_query_scale_start(model.config),
+        sampler_replay_fields=replay_cfg.fields if replay_cfg is not None else (),
+        sampler_replay_dir=sampler_replay_dir() if replay_cfg is not None else None,
     )
 
 
@@ -386,6 +391,7 @@ def main():
     # preflights.
     reject_unsupported_score_centering(async_config)
     reject_unsupported_sampling_mask_replay(async_config)
+    reject_unsupported_sampler_replay(async_config)
 
     # A throwaway env for the startup checks, built before any load so an unknown environment_type or a refused
     # environment_kwargs fails here.

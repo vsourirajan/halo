@@ -13,13 +13,22 @@ import sys
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 
-# vLLM module -> the patch module applied once it executed.
-_PATCHES = {
+# vLLM module -> patch module(s) applied once it executed.
+_PATCHES: dict[str, str | tuple[str, ...]] = {
     "vllm.model_executor.layers.fused_moe.routed_experts": "halo_runtime_whole_bank_load",
     "vllm.model_executor.models.utils": "halo_runtime_tie_scan_memo",
     "vllm.model_executor.model_loader.reload.layerwise": "halo_runtime_layerwise_in_place",
-    "vllm.entrypoints.openai.chat_completion.protocol": "halo_runtime_flat_top_logprobs",
-    "vllm.entrypoints.openai.chat_completion.serving": "halo_runtime_flat_top_logprobs",
+    "vllm.entrypoints.openai.chat_completion.protocol": (
+        "halo_runtime_flat_top_logprobs",
+        "halo_runtime_sampler_replay",
+    ),
+    "vllm.entrypoints.openai.chat_completion.serving": (
+        "halo_runtime_flat_top_logprobs",
+        "halo_runtime_sampler_replay",
+    ),
+    "vllm.v1.worker.gpu.model_runner": "halo_runtime_sampler_replay",
+    "vllm.v1.worker.gpu_model_runner": "halo_runtime_sampler_replay",
+    "vllm.v1.worker.gpu_worker": "halo_runtime_sampler_replay",
 }
 
 
@@ -35,14 +44,15 @@ def _run_image_sitecustomize() -> None:
 class _PatchAfterImport(importlib.abc.MetaPathFinder):
     """Wraps the target's loader so the patch runs after the module, and after any patch the image's hook applies."""
 
-    def __init__(self, patches: dict[str, str]):
+    def __init__(self, patches: dict[str, str | tuple[str, ...]]):
         self._pending = dict(patches)
         self._resolving: set[str] = set()
 
     def find_spec(self, fullname, path=None, target=None):
-        patch_name = self._pending.get(fullname)
-        if patch_name is None or fullname in self._resolving:
+        patch_entry = self._pending.get(fullname)
+        if patch_entry is None or fullname in self._resolving:
             return None
+        patch_names = (patch_entry,) if isinstance(patch_entry, str) else patch_entry
         self._resolving.add(fullname)
         try:
             spec = importlib.util.find_spec(fullname)
@@ -55,10 +65,11 @@ class _PatchAfterImport(importlib.abc.MetaPathFinder):
         def exec_module(module):
             original_exec_module(module)
             self._pending.pop(fullname, None)
-            try:
-                importlib.import_module(patch_name).apply()
-            except Exception:  # noqa: BLE001 — a broken patch must not break vLLM's own import
-                logging.getLogger(__name__).exception("failed to apply Halo runtime patch %s", patch_name)
+            for patch_name in patch_names:
+                try:
+                    importlib.import_module(patch_name).apply()
+                except Exception:  # noqa: BLE001 — a broken patch must not break vLLM's own import
+                    logging.getLogger(__name__).exception("failed to apply Halo runtime patch %s", patch_name)
 
         spec.loader.exec_module = exec_module  # type: ignore[method-assign]
         return spec

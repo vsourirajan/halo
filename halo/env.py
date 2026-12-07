@@ -189,6 +189,11 @@ def torch_trace_dir() -> str:
     return data_path("profiling", "torch")
 
 
+def sampler_replay_dir() -> str:
+    """Directory holding per-turn Sampler Replay BF16 files shared by vLLM and the trainer."""
+    return env_str("HALO_SAMPLER_REPLAY_DIR") or data_path("sampler_replay")
+
+
 def is_accelerate_fsdp_launch() -> bool:
     return env_flag("ACCELERATE_USE_FSDP")
 

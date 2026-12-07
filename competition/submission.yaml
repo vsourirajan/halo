@@ -159,6 +159,7 @@ builds_on:          # anyone else's published work you reused. You only get cred
   - "Beam technical report (Reflection AI): a linear token cost on final-answer length alongside an effort-scaled reasoning budget, which the reasoning-length cost arm follows for efficient reasoning"
   - "DeepSeek-V3.2 technical report: Keep Sampling Mask, replaying the rollout sampler's top-k/top-p truncation in the trainer, which the sampler-cut replay implements"
   - "MaxRL, arXiv:2602.02710 (https://arxiv.org/abs/2602.02710): the advantage (r - mean) / mean that weighs hard prompts up, used through Halo's use_maxrl in a Litmus arm"
+  - "Sampler Replay, arXiv:2611.41862 (https://github.com/chandar-lab/Sampler-Replay): replays vLLM BF16 layer inputs, final norm outputs, and logits into the trainer forward pass via STE, with Activation Trust Weighting (ATW) and clipped k3 sampler KL regularization; integrated into Halo's async environmental GRPO trainer and vLLM runtime patches"
 writeup: ""         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
                     # without signing in. Required with final_review: true. Keep it online until results
                     # are out. Cover: what you did and why, method, results, how to

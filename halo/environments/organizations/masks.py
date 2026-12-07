@@ -47,5 +47,7 @@ def mask_turn(message: Message) -> int:
     message.candidates = None
     message.routing_mask = None
     message.routing_prompt_tokens = None
+    message.sampler_replay_key = None
+    message.sampler_replay_prompt_tokens = None
     message.prompt_token_ids = None
     return tokens

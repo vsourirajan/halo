@@ -37,6 +37,8 @@ SAMPLED_IDS_MISSING_WARNING = "sampled_ids_missing"
 
 # Engine MoE routing for one turn: decoded mask + the prompt-token count it is aligned on.
 TurnRouting = tuple[torch.Tensor, int | None]
+# Engine Sampler Replay reference for one turn: file prefix + the prompt-token count it is aligned on.
+TurnSamplerReplay = tuple[str, int | None]
 
 
 class TurnRow(NamedTuple):
@@ -50,6 +52,7 @@ class TurnRow(NamedTuple):
     turn_routing: TurnRouting | None
     negative_only: bool = False
     candidates: CandidateLogprobs | None = None
+    sampler_replay: TurnSamplerReplay | None = None
 
 
 def single_trajectory_row(tokenized: tuple[torch.Tensor, torch.Tensor, torch.Tensor]) -> list[TurnRow]:
@@ -61,7 +64,7 @@ def _extends(prev: TurnRow, row: TurnRow, cap: int | None) -> bool:
     under the same context inside the merged row."""
     if prev.negative_only != row.negative_only or (prev.sampling_logps is None) != (row.sampling_logps is None):
         return False
-    if any(r.turn_routing is not None or r.candidates is not None for r in (prev, row)):
+    if any(r.turn_routing is not None or r.candidates is not None or r.sampler_replay is not None for r in (prev, row)):
         return False
     if cap is not None and len(row.prompt_ids) + len(row.completion_ids) > cap:
         return False
@@ -270,6 +273,11 @@ class TrajectoryTokenizeMixin:
                 )
             except ValueError as e:
                 self._batch_errors.record(f"routing_replay='rollout': malformed routed_experts payload: {e}")
+        sampler_replay = (
+            (message.sampler_replay_key, message.sampler_replay_prompt_tokens)
+            if getattr(self.async_config, "sampler_replay", ()) and message.sampler_replay_key
+            else None
+        )
         return TurnRow(
             prompt_ids=torch.tensor(prompt_ids, dtype=torch.long),
             completion_ids=torch.tensor(completion, dtype=torch.long),
@@ -280,6 +288,7 @@ class TrajectoryTokenizeMixin:
             turn_routing=turn_routing,
             negative_only=message.untrainable,
             candidates=message.candidates,
+            sampler_replay=sampler_replay,
         )
 
     def _tokenize_trajectory(self, result: RolloutResult) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:

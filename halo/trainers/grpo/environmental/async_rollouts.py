@@ -225,6 +225,7 @@ class AsyncRolloutMixin:
             rollout_config=self.async_config.get_rollout_config(
                 stop_token_ids=self._rollout_stop_token_ids,
                 reasoning_end_token_id=resolve_reasoning_end_token_id(self._reasoning_end_ids),
+                replay_run_dir=getattr(self, "_sampler_replay_run_dir", None),
             ),
             max_concurrent_rollouts=plan.max_concurrent,
             first_server=self.parallelism_config.get_data_parallel_rank(),
@@ -684,6 +685,8 @@ class AsyncRolloutMixin:
 
         if self._adapter_sync is not None:
             self._adapter_sync.reset()
+        if hasattr(self, "_cleanup_sampler_replay"):
+            self._cleanup_sampler_replay()
 
         self._loop = None
         # Re-arm: a second train() rebuilds the components above and needs a fresh push to the

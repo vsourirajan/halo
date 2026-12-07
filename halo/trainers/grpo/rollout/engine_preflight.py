@@ -4,8 +4,10 @@ unread; its refusal raises everywhere, while a server that is up and then cannot
 chat-template probe of a run with thinking off. Rank 0 probes the servers concurrently and the verdict reaches the peers
 over the c10d store, so a slow startup is never bounded by the NCCL watchdog."""
 
+import contextlib
 import logging
 import math
+import os
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import replace
@@ -103,6 +105,10 @@ class ServerRequirements(NamedTuple):
     llama_4_scale_start: int | None = None
     """The first position the trained tower's llama-4 query scale moves
     (:func:`~halo.models.moe.family_specs.llama_4_query_scale_start`); ``None`` for a tower with none."""
+    sampler_replay_fields: tuple[str, ...] = ()
+    """Sampler Replay fields ('layers', 'final', 'logits') the run requires vLLM to record; empty = off."""
+    sampler_replay_dir: str | None = None
+    """Shared node-local directory where vLLM writes Sampler Replay files for the trainer to read."""
 
 
 def _no_tool_parser(client_cls: type[WeightSyncClientBase]) -> str:
@@ -403,7 +409,7 @@ def _verify_server_flags_on_rank0(
     client_cls: type[WeightSyncClientBase], urls: list[str], needs: ServerRequirements
 ) -> None:
     readings = _across_servers(partial(_read_server_facts, client_cls, needs=needs), urls)
-    for url, (flags, accepted, sampled, candidates, window) in zip(urls, readings, strict=True):
+    for url, (flags, accepted, sampled, candidates, window, replay_issue) in zip(urls, readings, strict=True):
         refusals = [] if flags is None else _server_flag_refusals(client_cls, flags, needs)
         if (scale := _llama_4_scale_refusal(client_cls, flags, needs, window)) is not None:
             refusals.append(scale)
@@ -422,6 +428,8 @@ def _verify_server_flags_on_rank0(
                 f"sampled token's distribution; vLLM also needs --max-logprobs {needs.candidate_logprobs} or more). "
                 f"{client_cls.IMAGE_REMEDY}"
             )
+        if replay_issue is not None:
+            refusals.append(replay_issue)
         if refusals:
             raise ValueError(f"Rollout server {url} cannot serve this run: " + " ".join(refusals))
         logger.info(
@@ -568,13 +576,97 @@ def _probe_candidate_logprobs(client: WeightSyncClientBase, k: int) -> bool:
     )
 
 
+def _probe_sampler_replay(
+    client: WeightSyncClientBase, fields: tuple[str, ...], replay_dir: str
+) -> str | None:
+    """Verify vLLM's Sampler Replay capture on a one-token probe: prefix caching off for 'layers', choice echoes
+    ``sampler_replay_key``, and every requested ``<key>.<field>`` file is readable from this host. Returns ``None`` on
+    success or a refusal reason."""
+    if "layers" in fields:
+        try:
+            info = client.request(
+                "GET", "/server_info", retry=False, timeout=_PROBE_TIMEOUT_S, params={"config_format": "json"}
+            ).json()
+            cache_cfg = (info.get("vllm_config") or {}).get("cache_config") or {}
+            if cache_cfg.get("enable_prefix_caching") is True:
+                return (
+                    "sampler_replay with 'layers' needs every prompt token to run through the forward pass, but "
+                    "prefix caching is enabled on the server. Serve vLLM with --no-enable-prefix-caching."
+                )
+        except Exception:  # noqa: BLE001 — fall through to the generation probe if /server_info is unavailable
+            pass
+    probe_dir = os.path.join(replay_dir, "_preflight")
+    config = RolloutConfig(
+        backend=client.BACKEND_KEY,
+        temperature=1.0,
+        top_p=1.0,
+        max_tokens=1,
+        capture_token_ids=True,
+        capture_sampler_replay=fields,
+        sampler_replay_dir=probe_dir,
+        model_name=client.served_model_id(),
+    )
+    payload = build_payload([{"role": "user", "content": "ping"}], config)
+    expected_key = payload.get("sampler_replay_key")
+    if not expected_key:
+        return "sampler_replay preflight built no probe key; set HALO_SAMPLER_REPLAY_DIR to a shared directory."
+    paths = [f"{expected_key}.{f}" for f in fields]
+    try:
+        reply = client.request(
+            "POST", "/v1/chat/completions", retry=True, timeout=_PROBE_TIMEOUT_S, check=False, json=payload
+        )
+        if reply.status_code == 400:
+            return (
+                f"sampler_replay={list(fields)} probe was rejected with HTTP 400. Ensure the Halo vLLM runtime "
+                f"patches are mounted on PYTHONPATH with HALO_VLLM_SAMPLER_REPLAY={','.join(fields)}."
+            )
+        reply.raise_for_status()
+        turn = turn_from_chat_completion(reply.json(), config)
+        if turn.sampler_replay_key != expected_key:
+            return (
+                f"sampler_replay={list(fields)} probe returned sampler_replay_key={turn.sampler_replay_key!r} "
+                f"(expected {expected_key!r}). Mount the Halo vLLM runtime patches on PYTHONPATH and set "
+                f"HALO_VLLM_SAMPLER_REPLAY={','.join(fields)} on the server."
+            )
+        missing = [f for f, p in zip(fields, paths, strict=True) if not _file_has_written_data(p)]
+        if missing:
+            return (
+                f"sampler_replay={list(fields)} probe echoed the key, but file(s) for {missing} are missing, empty, "
+                f"or unwritten under {probe_dir}. Ensure trainer and vLLM share the same path for "
+                f"HALO_SAMPLER_REPLAY_DIR / HALO_DATA_ROOT and set HALO_VLLM_SAMPLER_REPLAY={','.join(fields)}."
+            )
+        return None
+    finally:
+        for path in paths:
+            with contextlib.suppress(OSError):
+                os.unlink(path)
+
+
+def _file_has_written_data(path: str) -> bool:
+    """True when ``path`` exists, has non-zero size, and is not an unwritten sparse ``ftruncate`` hole."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return False
+    if st.st_size <= 0:
+        return False
+    if st.st_size <= 65536:
+        try:
+            with open(path, "rb") as f:
+                return any(f.read())
+        except OSError:
+            return False
+    return getattr(st, "st_blocks", 1) > 0
+
+
 def _read_server_facts(
     client_cls: type[WeightSyncClientBase], url: str, needs: ServerRequirements
-) -> tuple[ServerFlags | None, bool | None, bool | None, bool | None, int | None]:
+) -> tuple[ServerFlags | None, bool | None, bool | None, bool | None, int | None, str | None]:
     """The launch flags of ``url`` and, where the run needs them, whether it accepts a tool-bearing request, reports
-    the ids it sampled and returns the candidate log-probs, and its window; ``None`` for a probe that did not answer."""
+    the ids it sampled, returns the candidate log-probs, its window, and any Sampler Replay probe refusal; ``None``
+    for a probe that did not answer (or passed, for replay)."""
     flags = _probe_server(client_cls, url, client_cls.read_server_flags, None, "read the launch flags of")
-    accepted = sampled = candidates = window = None
+    accepted = sampled = candidates = window = replay_issue = None
     if needs.llama_4_scale_start is not None:
         window = _probe_server(client_cls, url, client_cls.served_max_model_len, None, "read max_model_len from")
     if needs.sends_tools:
@@ -593,7 +685,15 @@ def _read_server_facts(
             None,
             "probe the candidate log-probs of",
         )
-    return flags, accepted, sampled, candidates, window
+    if needs.sampler_replay_fields and needs.sampler_replay_dir:
+        replay_issue = _probe_server(
+            client_cls,
+            url,
+            partial(_probe_sampler_replay, fields=needs.sampler_replay_fields, replay_dir=needs.sampler_replay_dir),
+            None,
+            "probe Sampler Replay capture on",
+        )
+    return flags, accepted, sampled, candidates, window, replay_issue
 
 
 def _verify_context_window_on_rank0(

@@ -8,6 +8,8 @@ from halo.models.fp8_rollout import RolloutWeightPrecision
 
 _RLRRMode = Literal["hrr", "prr"]
 ScoreCenteringWeights = Literal["none", "tis", "mis"]
+SamplerReplayField = Literal["layers", "final", "logits"]
+SAMPLER_REPLAY_FIELDS: tuple[str, ...] = get_args(SamplerReplayField)
 
 
 def rlrr_arg_name(config_field: str) -> str:
@@ -344,6 +346,76 @@ class ScoreCenteringArguments(ValidatedConfig):
             mis_low=self.score_centering_mis_low,
             mis_high=self.score_centering_mis_high,
         )
+
+
+@dataclass(frozen=True)
+class SamplerReplayConfig:
+    """Sampler Replay (arXiv:2611.41862): fields replayed from vLLM into the trainer forward via STE, plus optional
+    Activation Trust Weighting (ATW) threshold."""
+
+    fields: tuple[SamplerReplayField, ...]
+    atw_threshold: float | None = None
+
+
+@dataclass
+class SamplerReplayArguments(ValidatedConfig):
+    """Sampler Replay (arXiv:2611.41862) and sampler KL regularization knobs of the environmental GRPO objective."""
+
+    sampler_replay: list[SamplerReplayField] = field(
+        default_factory=list,
+        metadata={
+            "help": "Sampler states recorded by vLLM and replayed into the trainer forward pass via Straight-Through "
+            "Estimator (arXiv:2611.41862): any subset of ['layers', 'final', 'logits']. 'layers' replays the BF16 "
+            "residual stream entering every decoder layer and the final norm; 'final' replays the final norm output "
+            "(exact full-vocabulary score centering for an unquantized BF16 LM head, compatible with "
+            "use_chunked_grpo_logprobs); 'logits' replays full vocabulary logits. Empty = off."
+        },
+    )
+    sampler_replay_atw_threshold: float | None = field(
+        default=None,
+        metadata={
+            "help": "Activation Trust Weighting (ATW) cosine-distance threshold tau > 0: per token, weight = "
+            "max(0, 1 - d / tau) where d = max_i (1 - cos(h_sampler_i, h_trainer_i)) before swapping each replayed "
+            "layer. Requires 'layers' in sampler_replay. Unset = off."
+        },
+    )
+    sampler_kl_coef: float = field(
+        default=0.0,
+        metadata={
+            "help": "Coefficient on the clipped k3 KL penalty toward the sampler's log-probs "
+            "(r - 1 - log r, r = p / q, log r clipped to +-20, k3 capped at 10). 0 = off."
+        },
+    )
+
+    def _validate_fields(self) -> None:
+        super()._validate_fields()
+        owner = type(self).__name__
+        if not isinstance(self.sampler_replay, list):
+            raise ValueError(
+                f"{owner}: sampler_replay must be a list of fields from {SAMPLER_REPLAY_FIELDS}, "
+                f"got {self.sampler_replay!r}"
+            )
+        unknown = [name for name in self.sampler_replay if name not in SAMPLER_REPLAY_FIELDS]
+        if unknown:
+            raise ValueError(
+                f"{owner}: sampler_replay contains unknown field(s) {unknown}; "
+                f"expected a subset of {SAMPLER_REPLAY_FIELDS}"
+            )
+        if len(set(self.sampler_replay)) != len(self.sampler_replay):
+            raise ValueError(f"{owner}: sampler_replay contains duplicate entries: {self.sampler_replay!r}")
+        require_finite(owner, gt=0, **present(sampler_replay_atw_threshold=self.sampler_replay_atw_threshold))
+        if self.sampler_replay_atw_threshold is not None and "layers" not in self.sampler_replay:
+            raise ValueError(
+                f"{owner}: sampler_replay_atw_threshold={self.sampler_replay_atw_threshold} requires 'layers' in "
+                f"sampler_replay (got {self.sampler_replay!r}): ATW measures cosine distance on replayed layers."
+            )
+        require_finite(owner, ge=0, why=" (0 = off)", sampler_kl_coef=self.sampler_kl_coef)
+
+    def build_sampler_replay_config(self) -> SamplerReplayConfig | None:
+        if not self.sampler_replay:
+            return None
+        canonical = tuple(name for name in SAMPLER_REPLAY_FIELDS if name in self.sampler_replay)
+        return SamplerReplayConfig(fields=canonical, atw_threshold=self.sampler_replay_atw_threshold)
 
 
 @dataclass
