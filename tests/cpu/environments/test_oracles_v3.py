@@ -252,3 +252,26 @@ def test_measure_prompt_diversity_distinguishes_templated_vs_varied_prompts():
     assert d_ident["overall"]["mean_pairwise_jaccard_5gram"] == 1.0
     assert d_varied["overall"]["mean_pairwise_jaccard_5gram"] == 0.0
     assert d_varied["overall"]["distinct_5gram_ratio"] > d_ident["overall"]["distinct_5gram_ratio"]
+
+
+def test_negative_controls_fail_on_all_5_v3_families():
+    """RL task-factory negative controls: blank answers, constant predicates (return True / return False),
+    and dummy 3D coordinates must score 0.0 (killing the F1=0.667 constant-True reward hack)."""
+    pool = load_molecule_pool(None)
+    rows = generate_v3_tasks(pool, count=len(V3_TASK_FAMILIES) * 4, seed=777, split_tag="NC")
+    for row in rows:
+        # 1. Blank answer must always score 0.0
+        assert drug_discovery_reward("", row["answer"], row) == 0.0
+        assert drug_discovery_reward("I cannot determine the answer.", row["answer"], row) == 0.0
+
+        # 2. Constant predicates must score 0.0 on pharmacophore_sar_induction
+        if row["grading_mode"] == "predicate_f1":
+            const_true = "```python\ndef is_active(mol):\n    return True\n```"
+            const_false = "```python\ndef is_active(mol):\n    return False\n```"
+            assert drug_discovery_reward(const_true, row["answer"], row) == 0.0
+            assert drug_discovery_reward(const_false, row["answer"], row) == 0.0
+
+        # 3. Dummy origin 3D points must score 0.0 on pocket_pharmacophore_3d
+        if row["grading_mode"] == "interaction_points_3d":
+            assert drug_discovery_reward("0,0,0,Donor\n0,0,0,Acceptor\n0,0,0,Aromatic", row["answer"], row) == 0.0
+

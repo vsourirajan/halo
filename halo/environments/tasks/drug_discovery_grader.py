@@ -94,14 +94,18 @@ def grade_predicate_f1(
     min_f1: float | None = None,
     timeout: float = _PREDICATE_EVAL_TIMEOUT_S,
 ) -> float:
-    """F1 on ``held_out_molecules`` in ``[0, 1]`` (or binary 1/0 if ``min_f1`` is set); 0.0 on error."""
+    """Chance-corrected held-out F1 in ``[0, 1]`` (``f1 * max(0, 2 * balanced_accuracy - 1)``), or binary 1/0 if
+    ``min_f1`` is set; 0.0 on error or degenerate constant predictions (``return True`` / ``return False``)."""
     if not held_out_molecules:
         return 0.0
     metrics = evaluate_predicate_on_molecules(response, held_out_molecules, timeout=timeout)
     if "error" in metrics:
         return 0.0
-    f1 = float(metrics["f1"])
-    return float(f1 >= min_f1) if min_f1 is not None else f1
+    if metrics["tp"] == 0 or metrics["tn"] == 0:
+        return 0.0
+    youden_j = max(0.0, 2.0 * float(metrics["balanced_accuracy"]) - 1.0)
+    score = float(metrics["f1"]) * youden_j
+    return float(score >= min_f1) if min_f1 is not None else score
 
 
 def parse_interaction_points(text: str, *, max_points: int = 3) -> list[tuple[float, float, float, str]]:
