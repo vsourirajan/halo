@@ -10,6 +10,7 @@ from typing import Any
 from ray import cloudpickle
 
 from halo.environments.environment_base import EnvironmentBase
+from halo.environments.organizations.environment import OrganizationEnvironment
 from halo.environments.protocols.mcp import build_mcp_environment
 from halo.environments.protocols.native_tool_use import NativeToolUseEnvironment
 from halo.environments.protocols.react import build_react_math_environment, build_react_search_environment
@@ -109,6 +110,17 @@ def _build_native_combined(search_backend: str | None = None, **kwargs) -> Nativ
     return NativeToolUseEnvironment(tool_registry=build_combined_tools(search_backend=search_backend), **kwargs)
 
 
+def _build_organization(
+    task_environment: str, task_environment_kwargs: dict[str, Any] | None = None, **kwargs
+) -> OrganizationEnvironment:
+    """``task_environment`` names the registered type serving the task, built from ``task_environment_kwargs``; in a
+    Ray actor only the built-in types resolve by name. Each agent's task-tool turn is a turn of the one task episode,
+    so the task's ``max_turns`` defaults to the organization's."""
+    task_kwargs = {"max_turns": kwargs.get("max_turns") or OrganizationEnvironment.DEFAULT_MAX_TURNS}
+    task_kwargs.update(task_environment_kwargs or {})
+    return OrganizationEnvironment(build_environment(task_environment, task_kwargs), **kwargs)
+
+
 def _register_builtins():
     """Every factory forwards the full env_config, so YAML ``environment_kwargs`` reach the environment."""
     register_environment("react_math", lambda c: build_react_math_environment(**c))
@@ -137,6 +149,7 @@ def _register_builtins():
     register_environment("codeforces", lambda c: CodeContestsEnvironment(**{"output_comparison": "tokens", **c}))
     register_environment("exam_qa", lambda c: ExamQAEnvironment(**c))
     register_environment("litmus", lambda c: LitmusEnvironment(**c))
+    register_environment("organization", lambda c: _build_organization(**c))
 
 
 _register_builtins()

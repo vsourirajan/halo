@@ -4,6 +4,7 @@ play, its turn generation and retries, and the row an episode hands the trainer.
 import asyncio
 import contextvars
 import logging
+from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -89,6 +90,13 @@ class TurnGeneration:
     routing_mask: str | None = None
     routing_prompt_tokens: int | None = None
     prompt_token_ids: list[int] | None = None
+    prompt_tokens: int | None = None
+    """The engine's count of the request's prompt (``usage.prompt_tokens``); ``None`` where the reply reports none."""
+
+
+# One turn's request: the conversation, the turn's config and the episode's effort, plus ``tools=``, which replaces the
+# environment's tool schema for that request alone.
+TurnRequest = Callable[..., Awaitable[TurnGeneration]]
 
 
 def describe_exception(exc: BaseException) -> str:
@@ -268,8 +276,9 @@ class EpisodeDispatcher:
 
 
 @dataclass(frozen=True)
-class _PlayedEpisode:
-    """``lost_turn`` is the generation failure that ended it early, where one did."""
+class PlayedEpisode:
+    """``turns`` holds every generation the episode requested; ``lost_turn`` is the generation failure that ended it
+    early, where one did."""
 
     trajectory: Trajectory
     turns: list[TurnGeneration]
@@ -277,20 +286,44 @@ class _PlayedEpisode:
     lost_turn: Exception | None = None
 
 
+class EpisodePlayerMixin(ABC):
+    """An environment that plays its own episodes, holding several conversations at once where :func:`play_episode`
+    steps one; :func:`play_episode` hands it the episode."""
+
+    @abstractmethod
+    async def play(
+        self,
+        prompt: str | list[dict[str, Any]],
+        context: dict[str, Any] | None,
+        effort: EpisodeEffort,
+        request_turn: TurnRequest,
+        rollout: RolloutConfig,
+        *,
+        log_prefix: str,
+        keep_lost: Callable[[Exception], bool],
+    ) -> PlayedEpisode:
+        """:func:`play_episode`'s contract, the trajectory returned closed and graded."""
+
+
 async def play_episode(
     env: EnvironmentBase,
     prompt: str | list[dict[str, Any]],
     context: dict[str, Any] | None,
     effort: EpisodeEffort,
-    request_turn: Callable[[list[dict[str, Any]], RolloutConfig, EpisodeEffort], Awaitable[TurnGeneration]],
+    request_turn: TurnRequest,
     rollout: RolloutConfig,
     *,
     log_prefix: str,
     keep_lost: Callable[[Exception], bool],
-) -> _PlayedEpisode:
+) -> PlayedEpisode:
     """The loop every driver shares: reset, request and step each turn under ``effort``'s caps, close it truncated
-    where still open, stamp the effort, and release it on every path. A lost turn raises, unless ``keep_lost`` takes the
-    failure: then the episode closes on what it earned, stamped :data:`EPISODE_ERROR_KEY`, the failure returned."""
+    where still open, stamp the effort, and release it on every path; an :class:`EpisodePlayerMixin` environment plays
+    the episode itself. A lost turn raises, unless ``keep_lost`` takes the failure: then the episode closes on what it
+    earned, stamped :data:`EPISODE_ERROR_KEY`, the failure returned."""
+    if isinstance(env, EpisodePlayerMixin):
+        return await env.play(
+            prompt, context, effort, request_turn, rollout, log_prefix=log_prefix, keep_lost=keep_lost
+        )
     episode = EpisodeDispatcher(env)
     episode_ids, steps = await episode.reset([prompt], [context])
     eid, step = episode_ids[0], steps[0]
@@ -327,7 +360,7 @@ async def play_episode(
                 trajectory.info[EPISODE_ERROR_KEY] = describe_exception(lost)
             trajectory = (await episode.finalize_truncated([eid]))[0].trajectory
         effort.stamp(trajectory, generated)
-        return _PlayedEpisode(trajectory, turns, generated, lost)
+        return PlayedEpisode(trajectory, turns, generated, lost)
     finally:
         # On every path: a stateful env (SweEnvironment) leaks a sandbox working dir per episode.
         try:

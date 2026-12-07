@@ -111,6 +111,27 @@ class RolloutBudgetArguments(ValidatedConfig):
             "See agent-docs/training-methods/async-grpo/episodes.md#training-row-cap."
         },
     )
+    merge_prefix_turn_rows: bool = field(
+        default=False,
+        metadata={
+            "help": "Fold a turn into the previous per-turn row when the engine's prompt for it extends that row's "
+            "prompt and sampled ids exactly, the tokens between them masked, and the merged row stays within "
+            "max_train_row_tokens: an agent's run of turns trains as one row of its last turn's length instead of "
+            "one row per turn, each repeating the growing context. Token-global losses only (dapo, cispo). "
+            "See agent-docs/training-methods/async-grpo/objective.md#merged-turn-rows."
+        },
+    )
+    checkpoint_dense_rows: bool = field(
+        default=False,
+        metadata={
+            "help": "Recompute each dense training row's backbone forward in the backward (a reentrant checkpoint "
+            "around the row, the layer checkpoints inside it; the first forward builds no graph, so nothing an EP "
+            "layer stashes for its dispatch replay outlives the row), so a micro-batch holds one row's activations at "
+            "a time instead of every row's: memory follows the longest row, not the micro-batch's rows, for one more "
+            "forward per row. Needs the dense per-row path (use_chunked_grpo_logprobs, unpacked). "
+            "See agent-docs/training-methods/async-grpo/objective.md#checkpointed-rows."
+        },
+    )
 
     def _validate_fields(self) -> None:
         super()._validate_fields()

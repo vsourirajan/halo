@@ -1725,11 +1725,14 @@ def test_environment_config_env_specific_kwargs():
 
 def test_all_registered_envs_resolvable():
     """A factory ignoring ``env_config`` would keep an ``is not None`` check green while every rollout ran the class
-    default turns."""
+    default turns. An organization names the environment serving its task."""
     registered = [name for name in get_registered_environments() if name != "mcp"]  # MCP needs a server
     assert len(registered) >= 5, f"the registry went (nearly) empty — the loop below tests nothing: {registered}"
+    required = {"organization": {"task_environment": "exam_qa"}}
     for env_name in registered:
-        config = EnvironmentConfig(environment_type=env_name, max_turns=3)
+        config = EnvironmentConfig(
+            environment_type=env_name, max_turns=3, environment_kwargs=required.get(env_name, {})
+        )
         env = build_environment(config.environment_type, config.to_env_config())
         assert isinstance(env, EnvironmentBase), f"{env_name} resolved to {type(env).__name__}"
         assert env.max_turns == 3, f"{env_name} ignored max_turns from env_config (got {env.max_turns})"

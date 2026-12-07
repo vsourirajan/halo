@@ -12,6 +12,7 @@ import pytest
 from halo.configs.grpo_environmental import EnvironmentConfig
 from halo.environments.environment_base import EnvironmentBase
 from halo.environments.episodes.episode_keys import EPISODE_INVALID_KEY, EPISODE_INVALID_REASON_KEY
+from halo.environments.organizations.environment import OrganizationEnvironment
 from halo.environments.protocols.react import build_react_math_environment
 from halo.environments.registry import build_environment, get_registered_environments
 from halo.rewards.terms import EnvironmentTerm
@@ -29,6 +30,7 @@ _ENV_KWARGS = {
     "codeforces": {"sandbox_backend": "local"},
     "swe": {"sandbox_backend": "local"},
     "exam_qa": {},
+    "litmus": {},
     "native_math": {},
     "native_coding": {},
     "native_combined": {},
@@ -36,14 +38,32 @@ _ENV_KWARGS = {
     "react_search": {},
     "qa_search": {},
     "mcp": {},
+    "organization": {"task_environment": "exam_qa"},
 }
 
 # The turn budget each env class declares; absent means the base 10. Written out, since deriving it from the classes
 # the overview must describe would make the check agree with itself.
-_CLASS_DEFAULT_MAX_TURNS = {"code_contests": 15, "codeforces": 15, "swe": 20, "exam_qa": 8}
+_CLASS_DEFAULT_MAX_TURNS = {
+    "code_contests": 15,
+    "codeforces": 15,
+    "swe": 20,
+    "exam_qa": 8,
+    "litmus": 1,
+    "organization": 400,
+}
 
 # The environments whose reward grades only against ``context["answer"]``. Written out for the same reason.
-_REQUIRES_ANSWER = {"code_contests", "codeforces", "exam_qa", "qa_search", "react_math", "react_search", "swe"}
+_REQUIRES_ANSWER = {
+    "code_contests",
+    "codeforces",
+    "exam_qa",
+    "litmus",
+    "qa_search",
+    "react_math",
+    "react_search",
+    "swe",
+    "organization",
+}
 
 # The environments that register ``web_search``, with the options that make them register it.
 _SEARCH_ENV_KWARGS = {"exam_qa": {"open_book": True}, "native_combined": {}, "qa_search": {}, "react_search": {}}
@@ -263,11 +283,12 @@ def test_every_search_environment_takes_its_backend_from_the_config(env_type, mo
 
 
 def test_the_search_table_names_every_environment_that_registers_web_search():
-    """A preset gaining ``web_search`` must arrive in the table above."""
+    """A preset gaining ``web_search`` must arrive in the table above; an organization's tools are its task's."""
     registering = set()
     for env_type, kwargs in _ENV_KWARGS.items():
         env = build_environment(env_type, {**kwargs, **_SEARCH_ENV_KWARGS.get(env_type, {})})
-        if "web_search" in env.registry.names():
+        registry = (env.task_environment if isinstance(env, OrganizationEnvironment) else env).registry
+        if "web_search" in registry.names():
             registering.add(env_type)
     assert registering == set(_SEARCH_ENV_KWARGS)
 

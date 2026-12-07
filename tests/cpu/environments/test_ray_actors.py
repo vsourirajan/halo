@@ -530,6 +530,18 @@ def test_build_payload_gates_model_and_omits_empty_tools():
     assert "tools" not in payload
 
 
+def test_a_requests_own_tools_replace_the_environments():
+    """An organization's agents each hold their own tools: a request's list replaces the environment's, and an empty
+    one sends none."""
+    actor = _make_actor("native_math")
+    own = [{"type": "function", "function": {"name": "PostToChannel", "parameters": {"type": "object"}}}]
+    messages = [{"role": "user", "content": "hi"}]
+
+    assert actor._build_payload(messages, RolloutConfig(), None, own)["tools"] == own
+    assert "tools" not in actor._build_payload(messages, RolloutConfig(), None, [])
+    assert actor._build_payload(messages, RolloutConfig())["tools"] != own
+
+
 def test_build_payload_carries_the_chat_template_kwargs_only_when_set():
     """The run's template variables ride nested; the effort level never does (it travels top-level)."""
     actor = _make_actor("native_math")

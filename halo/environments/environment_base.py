@@ -4,6 +4,7 @@
 import asyncio
 import itertools
 import logging
+import random
 import re
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
@@ -39,6 +40,32 @@ logger = logging.getLogger(__name__)
 _CJK_SCRIPT = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]")
 
 
+def build_action_message(action: str, context: dict[str, Any] | None, max_tool_calls: int | None) -> Message:
+    """The assistant turn a step context records, its engine captures included and its calls trimmed to
+    ``max_tool_calls``: uncapped, the message advertises more calls than tool-result messages, which the re-tokenizer
+    rejects."""
+    ctx = context or {}
+    tool_calls = ctx.get("tool_calls")
+    if max_tool_calls is not None and tool_calls is not None and len(tool_calls) > max_tool_calls:
+        tool_calls = tool_calls[:max_tool_calls]
+    return Message.assistant(
+        action,
+        tool_calls=tool_calls,
+        thinking=ctx.get("reasoning"),
+        token_ids=ctx.get("token_ids"),
+        token_logprobs=ctx.get("token_logprobs"),
+        candidates=ctx.get("candidates"),
+        routing_mask=ctx.get("routing_mask"),
+        routing_prompt_tokens=ctx.get("routing_prompt_tokens"),
+        prompt_token_ids=ctx.get("prompt_token_ids"),
+        thinking_cap=ctx.get("thinking_cap"),
+        reasoning_tokens=ctx.get("reasoning_tokens"),
+        # An engine abort is a cut turn too: the fragment must never train as a natural stop.
+        truncated=ctx.get("finish_reason") in ENGINE_CUT_FINISH_REASONS,
+        cut_tool_calls=ctx.get(CUT_TOOL_CALLS_KEY),
+    )
+
+
 class EnvironmentBase(ToolCallAccountingMixin, TurnRecoveryMixin, EffortProfilesMixin, EpisodeScoringMixin, ABC):
     """A multi-turn GRPO environment; subclasses implement ``_reset_single``, ``_step_single`` and ``_grade_episode``.
     One instance serves concurrent episodes, so per-episode state lives on the trajectory, never on the instance."""
@@ -57,6 +84,10 @@ class EnvironmentBase(ToolCallAccountingMixin, TurnRecoveryMixin, EffortProfiles
     # Whether :meth:`observation_view` rewrites earlier messages, so a turn's prompt is no prefix of the next one's and
     # only per-turn training rows render what the engine saw.
     rewrites_history_in_view: bool = False
+
+    # Whether :meth:`resolve_group_context` draws conditioning a training group shares, which the trainer stamps on
+    # every member's context at each step.
+    DRAWS_GROUP_CONTEXT: bool = False
 
     def __init__(
         self,
@@ -179,6 +210,11 @@ class EnvironmentBase(ToolCallAccountingMixin, TurnRecoveryMixin, EffortProfiles
         """Passed to the rollout engine as ``tools=``; overridden by the tool-use envs."""
         return None
 
+    def resolve_group_context(self, step: int, rng: random.Random) -> dict[str, Any]:
+        """The context columns one training group shares at optimizer step ``step``, drawn from ``rng``; a member's own
+        non-null column wins. Only an environment setting :attr:`DRAWS_GROUP_CONTEXT` is asked."""
+        return {}
+
     @final
     async def discover_tools_schema(self) -> list[dict[str, Any]]:
         """On an unused environment, return a nonempty snapshot of its dynamic tools and release discovery resources."""
@@ -294,30 +330,7 @@ class EnvironmentBase(ToolCallAccountingMixin, TurnRecoveryMixin, EffortProfiles
         return [self._episode(episode_id) for episode_id in episode_ids]
 
     def _add_action_message(self, trajectory: Trajectory, action: str, context: dict[str, Any] | None) -> None:
-        ctx = context or {}
-        tool_calls = ctx.get("tool_calls")
-        # Uncapped, the message advertises more calls than tool-result messages, which the re-tokenizer rejects.
-        cap = self.max_tool_calls_per_turn
-        if cap is not None and tool_calls is not None and len(tool_calls) > cap:
-            tool_calls = tool_calls[:cap]
-        trajectory.add_message(
-            Message.assistant(
-                action,
-                tool_calls=tool_calls,
-                thinking=ctx.get("reasoning"),
-                token_ids=ctx.get("token_ids"),
-                token_logprobs=ctx.get("token_logprobs"),
-                candidates=ctx.get("candidates"),
-                routing_mask=ctx.get("routing_mask"),
-                routing_prompt_tokens=ctx.get("routing_prompt_tokens"),
-                prompt_token_ids=ctx.get("prompt_token_ids"),
-                thinking_cap=ctx.get("thinking_cap"),
-                reasoning_tokens=ctx.get("reasoning_tokens"),
-                # An engine abort is a cut turn too: the fragment must never train as a natural stop.
-                truncated=ctx.get("finish_reason") in ENGINE_CUT_FINISH_REASONS,
-                cut_tool_calls=ctx.get(CUT_TOOL_CALLS_KEY),
-            )
-        )
+        trajectory.add_message(build_action_message(action, context, self.max_tool_calls_per_turn))
 
     def _finalize_step(
         self,

@@ -158,6 +158,7 @@ def turn_from_chat_completion(data: dict[str, Any], config: RolloutConfig) -> Tu
         # The engine's prompt length anchors the mask; the trainer's re-render can differ by a token.
         routing_prompt_tokens=usage.get("prompt_tokens") if routing_mask else None,
         prompt_token_ids=prompt_token_ids,
+        prompt_tokens=usage.get("prompt_tokens"),
         finish_reason=get_finish_reason(
             choice, completion_tokens=usage.get("completion_tokens"), max_tokens=config.max_tokens
         ),

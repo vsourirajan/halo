@@ -20,6 +20,7 @@ import aiohttp
 import ray
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
+from halo.config_validation import present
 from halo.environments.environment_base import EnvironmentBase
 from halo.environments.episodes.episode_keys import CONTEXT_OVERFLOW_KEY
 from halo.environments.episodes.reasoning_effort import EpisodeEffort, bind_episode_effort
@@ -339,10 +340,12 @@ class EnvironmentActor:
         messages: list[dict[str, str]],
         config: RolloutConfig,
         effort: EpisodeEffort,
+        tools: list[dict[str, Any]] | None = None,
     ) -> TurnGeneration:
-        """A genuine client 4xx or a shutdown error is terminal; any other transport or engine fault retries."""
+        """A genuine client 4xx or a shutdown error is terminal; any other transport or engine fault retries. ``tools``
+        replaces the environment's schema for this request."""
         return await generate_turn(
-            partial(self._generate, client, server_url, messages, config, effort.level),
+            partial(self._generate, client, server_url, messages, config, effort.level, **present(tools=tools)),
             config,
             retry_on=(TimeoutError, aiohttp.ClientError, RuntimeError),
             giveup=_should_giveup,
@@ -357,11 +360,12 @@ class EnvironmentActor:
         messages: list[dict[str, str]],
         config: RolloutConfig,
         reasoning_effort: str | None = None,
+        tools: list[dict[str, Any]] | None = None,
     ) -> TurnGeneration:
         """One chat-completions request, and a ``/detokenize`` for a call cut at the cap, each under
         ``config.request_timeout`` of engine-serving time. Raw aiohttp, since the server URL is chosen per call."""
         url = _http_url(server_url.rstrip("/"))
-        payload = self._build_payload(messages, config, reasoning_effort)
+        payload = self._build_payload(messages, config, reasoning_effort, tools)
 
         async def _exchange() -> dict:
             async with client.post(f"{url}/v1/chat/completions", json=payload) as resp:
@@ -390,8 +394,9 @@ class EnvironmentActor:
         messages: list[dict],
         config: RolloutConfig,
         reasoning_effort: str | None = None,
+        tools: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        return build_payload(messages, config, reasoning_effort, self._tools_schema)
+        return build_payload(messages, config, reasoning_effort, self._tools_schema if tools is None else tools)
 
     async def shutdown(self):
         """Idempotent; called by RolloutManager.shutdown."""
