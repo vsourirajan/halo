@@ -13,11 +13,11 @@ import sys
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 
-# vLLM module -> patch module(s) applied once it executed.
-_PATCHES: dict[str, str | tuple[str, ...]] = {
-    "vllm.model_executor.layers.fused_moe.routed_experts": "halo_runtime_whole_bank_load",
-    "vllm.model_executor.models.utils": "halo_runtime_tie_scan_memo",
-    "vllm.model_executor.model_loader.reload.layerwise": "halo_runtime_layerwise_in_place",
+# vLLM module -> runtime patch module(s) applied once it executed.
+_RUNTIME_PATCHES: dict[str, tuple[str, ...]] = {
+    "vllm.model_executor.layers.fused_moe.routed_experts": ("halo_runtime_whole_bank_load",),
+    "vllm.model_executor.models.utils": ("halo_runtime_tie_scan_memo",),
+    "vllm.model_executor.model_loader.reload.layerwise": ("halo_runtime_layerwise_in_place",),
     "vllm.entrypoints.openai.chat_completion.protocol": (
         "halo_runtime_flat_top_logprobs",
         "halo_runtime_sampler_replay",
@@ -26,19 +26,27 @@ _PATCHES: dict[str, str | tuple[str, ...]] = {
         "halo_runtime_flat_top_logprobs",
         "halo_runtime_sampler_replay",
     ),
-    "vllm.v1.worker.gpu.model_runner": "halo_runtime_sampler_replay",
-    "vllm.v1.worker.gpu_model_runner": "halo_runtime_sampler_replay",
-    "vllm.v1.worker.gpu_worker": "halo_runtime_sampler_replay",
+    "vllm.v1.worker.gpu.model_runner": ("halo_runtime_sampler_replay",),
+    "vllm.v1.worker.gpu_model_runner": ("halo_runtime_sampler_replay",),
+    "vllm.v1.worker.gpu_worker": ("halo_runtime_sampler_replay",),
 }
 
 
-def _run_image_sitecustomize() -> None:
+def _run_image_sitecustomize() -> dict[str, str]:
     for entry in sys.path:
         path = os.path.join(os.path.abspath(entry or os.curdir), "sitecustomize.py")
         if os.path.dirname(path) != _HERE and os.path.isfile(path):
             spec = importlib.util.spec_from_file_location("_image_sitecustomize", path)
-            spec.loader.exec_module(importlib.util.module_from_spec(spec))
-            return
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            raw = getattr(mod, "_PATCHES", None)
+            if isinstance(raw, dict):
+                return {
+                    str(k): (v if isinstance(v, str) else ",".join(str(x) for x in v))
+                    for k, v in raw.items()
+                }
+            return {}
+    return {}
 
 
 class _PatchAfterImport(importlib.abc.MetaPathFinder):
@@ -75,5 +83,18 @@ class _PatchAfterImport(importlib.abc.MetaPathFinder):
         return spec
 
 
-_run_image_sitecustomize()
-sys.meta_path.insert(0, _PatchAfterImport(_PATCHES))
+_IMAGE_PATCHES = _run_image_sitecustomize()
+
+# The stock vLLM image's ``vllm_image_identity_patch.py`` executes:
+#     ",".join(sorted(sys.modules["sitecustomize"]._PATCHES.values()))
+# Keep every value in ``_PATCHES`` a plain ``str`` (never a tuple) so the prebuilt image's identity patch succeeds
+# without raising TypeError and reports both baked-in image patches and runtime overlay patches on ``/server_info``.
+_PATCHES: dict[str, str] = {
+    **_IMAGE_PATCHES,
+    **{
+        target: ",".join(([_IMAGE_PATCHES[target]] if target in _IMAGE_PATCHES else []) + list(names))
+        for target, names in _RUNTIME_PATCHES.items()
+    },
+}
+
+sys.meta_path.insert(0, _PatchAfterImport(_RUNTIME_PATCHES))

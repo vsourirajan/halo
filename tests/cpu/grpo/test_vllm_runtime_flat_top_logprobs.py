@@ -147,3 +147,54 @@ def test_runtime_patch_roundtrips_pydantic_and_candidate_logprobs():
                 sys.modules.pop(k, None)
             else:
                 sys.modules[k] = prev
+
+
+def test_runtime_sitecustomize_preserves_stock_vllm_image_identity_patch():
+    """Stock ``vllm_image_identity_patch.py`` runs ``','.join(sorted(sys.modules['sitecustomize']._PATCHES.values()))``;
+    every value in runtime ``sitecustomize._PATCHES`` must stay a plain ``str`` so ``/server_info`` reports identity."""
+    import importlib.util
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parents[3]
+    rt_path = repo_root / "docker/vllm/runtime_patches/sitecustomize.py"
+    id_path = repo_root / "docker/vllm/patches/vllm_image_identity_patch.py"
+
+    saved_meta = list(sys.meta_path)
+    saved_mods = {k: sys.modules.get(k) for k in ("sitecustomize", "vllm", "vllm.envs")}
+    try:
+        spec = importlib.util.spec_from_file_location("_test_rt_sitecustomize", rt_path)
+        assert spec is not None and spec.loader is not None
+        rt_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(rt_mod)
+
+        assert all(isinstance(v, str) for v in rt_mod._PATCHES.values())
+        assert "halo_runtime_flat_top_logprobs" in rt_mod._PATCHES[_PROTOCOL_MOD]
+        assert "halo_runtime_sampler_replay" in rt_mod._PATCHES[_PROTOCOL_MOD]
+
+        vllm_mod = types.ModuleType("vllm")
+        vllm_mod.__version__ = "0.32.0"
+        envs_mod = types.ModuleType("vllm.envs")
+        envs_mod.environment_variables = {}
+        vllm_mod.envs = envs_mod
+
+        sys.modules["sitecustomize"] = rt_mod
+        sys.modules["vllm"] = vllm_mod
+        sys.modules["vllm.envs"] = envs_mod
+
+        id_spec = importlib.util.spec_from_file_location("_test_vllm_identity", id_path)
+        assert id_spec is not None and id_spec.loader is not None
+        id_mod = importlib.util.module_from_spec(id_spec)
+        id_spec.loader.exec_module(id_mod)
+        id_mod.apply()
+
+        identity = envs_mod.environment_variables["VLLM_HALO_PATCHES"]()
+        assert identity.startswith("0.32.0|")
+        assert "halo_runtime_flat_top_logprobs" in identity
+        assert "halo_runtime_sampler_replay" in identity
+    finally:
+        sys.meta_path[:] = saved_meta
+        for k, prev in saved_mods.items():
+            if prev is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = prev
