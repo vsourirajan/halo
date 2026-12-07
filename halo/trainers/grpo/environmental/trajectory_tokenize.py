@@ -30,6 +30,8 @@ logger = logging.getLogger(__name__)
 
 # Untrainable turns (``Message.untrainable``) that became no negative-only row, over all of them.
 UNTRAINABLE_TURNS_ROWLESS_FRAC_KEY = "sampling/untrainable_turns_rowless_frac"
+# Per-turn rows folded into an earlier row of their trajectory, over all per-turn rows built.
+MERGED_TURN_ROWS_FRAC_KEY = "sampling/merged_turn_rows_frac"
 SAMPLED_IDS_MISSING_WARNING = "sampled_ids_missing"
 
 
@@ -52,6 +54,47 @@ class TurnRow(NamedTuple):
 
 def single_trajectory_row(tokenized: tuple[torch.Tensor, torch.Tensor, torch.Tensor]) -> list[TurnRow]:
     return [TurnRow(*tokenized, None, None)]
+
+
+def _extends(prev: TurnRow, row: TurnRow, cap: int | None) -> bool:
+    """Whether ``row``'s prompt is ``prev``'s prompt and sampled ids followed by more context, so ``prev``'s tokens score
+    under the same context inside the merged row."""
+    if prev.negative_only != row.negative_only or (prev.sampling_logps is None) != (row.sampling_logps is None):
+        return False
+    if any(r.turn_routing is not None or r.candidates is not None for r in (prev, row)):
+        return False
+    if cap is not None and len(row.prompt_ids) + len(row.completion_ids) > cap:
+        return False
+    head, seen = len(prev.prompt_ids), len(prev.prompt_ids) + len(prev.completion_ids)
+    return (
+        len(row.prompt_ids) >= seen
+        and torch.equal(row.prompt_ids[:head], prev.prompt_ids)
+        and torch.equal(row.prompt_ids[head:seen], prev.completion_ids)
+    )
+
+
+def _fold(prev: TurnRow, row: TurnRow) -> TurnRow:
+    gap = row.prompt_ids[len(prev.prompt_ids) + len(prev.completion_ids) :]
+    logps = None
+    if prev.sampling_logps is not None:
+        unsampled = torch.zeros(len(gap), dtype=prev.sampling_logps.dtype)
+        logps = torch.cat([prev.sampling_logps, unsampled, row.sampling_logps])
+    return prev._replace(
+        completion_ids=torch.cat([prev.completion_ids, gap, row.completion_ids]),
+        loss_mask=torch.cat([prev.loss_mask, torch.zeros(len(gap), dtype=prev.loss_mask.dtype), row.loss_mask]),
+        sampling_logps=logps,
+    )
+
+
+def merge_prefix_turn_rows(rows: list[TurnRow], cap: int | None) -> list[TurnRow]:
+    """Each row folded into the previous one where :func:`_extends` holds."""
+    merged: list[TurnRow] = []
+    for row in rows:
+        if merged and _extends(merged[-1], row, cap):
+            merged[-1] = _fold(merged[-1], row)
+        else:
+            merged.append(row)
+    return merged
 
 
 def rollout_template_kwargs(rollout_kwargs: dict, reasoning_effort: str | None) -> dict:
@@ -135,6 +178,12 @@ class TrajectoryTokenizeMixin:
             self._world_metrics.fraction(
                 "sampling/rows_over_cap_frac", self._rows_over_cap, self._rows_over_cap + trainable_rows
             )
+        if self.async_config.merge_prefix_turn_rows:
+            built = sum(len(rows) for rows in per_trajectory)
+            cap = self.async_config.max_train_row_tokens
+            per_trajectory = [merge_prefix_turn_rows(rows, cap) for rows in per_trajectory]
+            folded = built - sum(len(rows) for rows in per_trajectory)
+            self._world_metrics.fraction(MERGED_TURN_ROWS_FRAC_KEY, folded, built)
         return per_trajectory
 
     def _tokenize_trajectory_turns(self, result: RolloutResult) -> list[TurnRow]:

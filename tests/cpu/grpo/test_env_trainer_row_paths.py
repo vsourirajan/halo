@@ -43,7 +43,7 @@ def _flat_render(msgs, add_generation_prompt, _template_kwargs, include_thinking
     return ids
 
 
-def _trainer(cap: int | None = None, per_turn: bool = True, context_limit: int = 100_000):
+def _trainer(cap: int | None = None, per_turn: bool = True, context_limit: int = 100_000, merge: bool = False):
     """The trainer's real tokenize methods over a stub state; the fallback re-render is a sentinel."""
     trainer = object.__new__(DistributedAsyncEnvironmentalGRPOTrainer)
     trainer._rollout_routing_replay = False
@@ -55,6 +55,7 @@ def _trainer(cap: int | None = None, per_turn: bool = True, context_limit: int =
         max_train_row_tokens=cap,
         train_on_sampled_tokens=per_turn,
         drop_degenerate_groups=False,
+        merge_prefix_turn_rows=merge,
     )
     trainer._rollout_env = engine_view_env()
     trainer._rows_over_cap = 0

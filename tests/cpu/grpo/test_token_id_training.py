@@ -59,6 +59,7 @@ class _DiscoveryRenderHost(AsyncRolloutMixin, TrajectoryTokenizeMixin):
             train_on_sampled_tokens=train_on_sampled_tokens,
             rollout_chat_template_kwargs={},
             max_train_row_tokens=None,
+            merge_prefix_turn_rows=False,
         )
         self._start_rollout_pool = mock.Mock()
         self._form_weight_sync_group = mock.Mock()

@@ -465,6 +465,7 @@ class _Round:
         self.state, self.args = types.SimpleNamespace(global_step=0), types.SimpleNamespace(report_to=[])
         self._leader = leader
         self._group_random_effort, self._batch_errors, self._prefetch_enabled = False, BatchBuildFence(), False
+        self._draws_group_context = False
         self._tokenizer = _CountingTokenizer()
         episodes = [_episode(["xx", None, "xxxx"]), _episode(["xxx"])]
         self._loop = types.SimpleNamespace(run_until_complete=lambda batch: batch)

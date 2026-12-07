@@ -27,6 +27,7 @@ from halo.configs.grpo import (
 )
 from halo.configs.rollout_arguments import RolloutBudgetArguments, RolloutSamplingArguments
 from halo.configs.script_arguments import DEFAULT_ANSWER_FIELD, CommonScriptArguments
+from halo.data.task_replay import TaskReplaySettings
 from halo.env import DEFAULT_NCCL_TIMEOUT_MINUTES, WATCHDOG_WARN_FRACTION, nccl_timeout
 from halo.environments.rollout_config import (
     ENABLE_THINKING,
@@ -496,6 +497,38 @@ class AsyncRolloutConfig(
             "See agent-docs/training-methods/async-grpo/setup.md#multiple-servers-and-prefetch."
         },
     )
+    task_sampling: Literal["uniform", "plr"] = field(
+        default="uniform",
+        metadata={
+            "help": "How a training round draws its tasks: uniform (TRL's shuffled pass over the dataset) or plr, "
+            "prioritized level replay: tasks never drawn first, then by the rank of each task's score (the EMA of its "
+            "groups' mean absolute advantage) mixed with how long ago it was drawn, leaving out the rounds still in "
+            "flight. plr sets ignore_data_skip, since its saved state carries the resume. "
+            "See agent-docs/training-methods/async-grpo/setup.md#task-sampling."
+        },
+    )
+    plr_score_ema: float | None = field(
+        default=None,
+        metadata={"help": "Under task_sampling: plr, the weight of a task's newest score in its EMA (unset = 0.8)."},
+    )
+    plr_temperature: float | None = field(
+        default=None,
+        metadata={"help": "Under task_sampling: plr, the rank priority rank ** (-1 / temperature) (unset = 1)."},
+    )
+    plr_staleness: float | None = field(
+        default=None,
+        metadata={
+            "help": "Under task_sampling: plr, the share of the replay weight given to how many rounds ago a task was "
+            "drawn (unset = 0.05)."
+        },
+    )
+    plr_inflight_rounds: int | None = field(
+        default=None,
+        metadata={
+            "help": "Under task_sampling: plr, how many of the latest rounds are still unscored, whose tasks are not "
+            "drawn again (unset = prefetch_depth + 1 when prefetching, else 1)."
+        },
+    )
     model_name: str | None = field(
         default=RolloutConfig.model_name,
         metadata={
@@ -565,6 +598,7 @@ class AsyncRolloutConfig(
                 f"{owner}: prefetch_depth={self.prefetch_depth} sets how many rounds prefetch holds, but {why}, "
                 "or remove prefetch_depth."
             )
+        self._validate_task_sampling(owner)
         # A negative budget reaches backoff as no limit: a wedged server is retried until the NCCL watchdog fires.
         require_int(owner, ge=0, why=" (0 = one attempt, no retry)", max_retries=self.max_retries)
         # Wall-clock: a non-positive deadline cancels every episode on entry, halting the run as an empty batch.
@@ -733,6 +767,34 @@ class AsyncRolloutConfig(
         if self.enable_prefetch is None:
             return len(self.get_server_urls()) > 1
         return self.enable_prefetch
+
+    def task_replay_settings(self) -> TaskReplaySettings | None:
+        """The PLR sampler's settings with every unset knob at its default, ``None`` under uniform sampling. A round
+        stays in flight until its advantages score it, which prefetch delays by its depth."""
+        if self.task_sampling != "plr":
+            return None
+        inflight = self.plr_inflight_rounds
+        if inflight is None:
+            inflight = self.prefetch_depth + 1 if self.prefetch_active() else 1
+        return TaskReplaySettings(
+            **present(score_ema=self.plr_score_ema, temperature=self.plr_temperature, staleness=self.plr_staleness),
+            inflight_rounds=inflight,
+        )
+
+    def _validate_task_sampling(self, owner: str) -> None:
+        """A plr_* knob under uniform sampling would read as tuning a sampler that never runs."""
+        knobs = present(
+            plr_score_ema=self.plr_score_ema,
+            plr_temperature=self.plr_temperature,
+            plr_staleness=self.plr_staleness,
+            plr_inflight_rounds=self.plr_inflight_rounds,
+        )
+        if self.task_sampling != "plr" and knobs:
+            raise ValueError(
+                f"{owner}: {sorted(knobs)} tune the PLR task sampler, but task_sampling is {self.task_sampling!r}. "
+                "Set task_sampling: plr, or remove them."
+            )
+        self.task_replay_settings()
 
     @classmethod
     def rollout_field_sources(cls) -> dict[str, str]:

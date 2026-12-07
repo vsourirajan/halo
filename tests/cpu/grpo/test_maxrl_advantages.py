@@ -253,6 +253,7 @@ def _env_step(rewards, num_generations, mode, valid=None, use_maxrl=True):
         args=types.SimpleNamespace(scale_rewards="none"),
         async_config=types.SimpleNamespace(scale_rewards_std_floor=0.0, use_maxrl=use_maxrl),
         _world_metrics=_WorldMetrics(),
+        _feed_task_replay=lambda *round_scores: None,
     )
     valid = [True] * len(rewards) if valid is None else valid
     rollouts = [

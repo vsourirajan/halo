@@ -596,6 +596,8 @@ class StepBatchMixin:
         if maxrl and mode == "train":
             zero_mean = maxrl_zero_mean_groups(rewards, num_generations, valid_mask=valid)
             self._world_metrics.fraction(MAXRL_ZERO_MEAN_GROUP_FRAC_KEY, zero_mean.sum(), zero_mean.numel())
+        if mode == "train":
+            self._feed_task_replay(rows.rollout_results, traj_advantages, valid, num_generations)
         return episode_state, traj_advantages, rows.to_rows(traj_advantages)
 
     def _track_empty_rollout_step(self, rollout_results: list[RolloutResult], gathered_valid: torch.Tensor) -> None:

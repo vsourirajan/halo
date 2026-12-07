@@ -13,6 +13,7 @@ from typing import ClassVar
 import torch
 import torch.nn.functional as F
 from torch import nn
+from torch.utils.checkpoint import checkpoint
 from trl import GRPOTrainer
 from trl.extras.profiling import profiling_decorator
 
@@ -194,6 +195,9 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
     # Set by a trainer whose train-mode rows reach the backbone as flattened micro-batches (a packed varlen call per
     # call of the scorer) instead of one call per row.
     _packs_microbatches = False
+    # Set by a trainer whose dense rows each recompute their backbone forward in the backward, so a micro-batch holds
+    # one row's activations at a time instead of every row's.
+    _checkpoints_dense_rows = False
     _full_logits_bytes_per_logit = FULL_LOGITS_BYTES_PER_LOGIT
     # Armed by :meth:`_scoring_with_completion_term` around one loss forward.
     _armed_completion_term: CompletionTerm | None = None
@@ -506,8 +510,18 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
         holds them."""
         spans, n_comps = spans if spans is not None else dense_row_spans(attention_mask, logits_to_keep)
         widths = [max(n_comp, 1) for n_comp in n_comps]
+        checkpointed = self._checkpoints_dense_rows and self.model.training and torch.is_grad_enabled()
+        # Reentrant, so the row's first forward runs without autograd and nothing an EP layer stashes for its replay
+        # outlives the row; the grad-carrying stand-in connects the output to the parameters' backward.
+        carrier = torch.ones((), device=input_ids.device, requires_grad=True) if checkpointed else None
+
+        def row_hidden(ids: torch.Tensor, width: int, _carrier: torch.Tensor | None = None) -> torch.Tensor:
+            return self._backbone_hidden_state(unwrapped_model, ids, None, width)[0, -width:]
+
         rows = [
-            self._backbone_hidden_state(unwrapped_model, input_ids[i : i + 1, lo:hi], None, width)[0, -width:]
+            checkpoint(row_hidden, input_ids[i : i + 1, lo:hi], width, carrier, use_reentrant=True)
+            if checkpointed
+            else row_hidden(input_ids[i : i + 1, lo:hi], width)
             for i, ((lo, hi), width) in enumerate(zip(spans, widths, strict=True))
         ]
         return torch.cat(rows), widths

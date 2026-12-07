@@ -183,6 +183,7 @@ def _env_compute_advantages(rewards, num_generations, valid=None):
     me = types.SimpleNamespace(
         args=types.SimpleNamespace(scale_rewards="none"),
         async_config=types.SimpleNamespace(scale_rewards_std_floor=0.0, use_maxrl=False),
+        _feed_task_replay=lambda *round_scores: None,
     )
     rows = TrajectoryRowMap(_rollouts([False] * len(rewards), rewards.tolist(), valid), [1] * len(rewards), 0, False)
     _state, traj_advantages, _rows = DistributedAsyncEnvironmentalGRPOTrainer._step_advantages(

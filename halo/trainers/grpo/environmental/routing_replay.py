@@ -21,7 +21,10 @@ from halo.models.introspection.config_access import text_config
 from halo.models.introspection.module_tree import decoder_layer_index
 from halo.models.introspection.unwrapping import unwrap_framework_wrappers
 from halo.runtime.ranks import is_global_main_process
-from halo.trainers.grpo.environmental.environmental_rules import reject_unsupported_routing_replay
+from halo.trainers.grpo.environmental.environmental_rules import (
+    reject_unreplayable_rollout_routing,
+    reject_unsupported_routing_replay,
+)
 from halo.trainers.grpo.environmental.rollout_routing import (
     ROLLOUT_COVERAGE_SHAPES,
     RolloutRouting,
@@ -304,7 +307,7 @@ class RoutingReplayMixin:
 
     def _build_routing_replay_injector(self, mode: str) -> RoutingReplayInjector | None:
         """``None`` when off; refuses an unknown mode, a model without EP layers or whose family cannot re-derive gate
-        weights, and an unsupported setup."""
+        weights, rollout replay of a family the rollout backend returns no routing for, and an unsupported setup."""
         modes = get_args(AsyncRolloutConfig.__annotations__["routing_replay"])
         if mode not in modes:
             raise ValueError(f"routing_replay must be one of {list(modes)}, got {mode!r}")
@@ -313,9 +316,9 @@ class RoutingReplayMixin:
             return None
         injector = build_routing_replay_injector(self.model)
         if mode == "rollout":
-            refusals = sorted({m.FAMILY.rollout_routing_replay_refusal for m in injector.layers} - {None})
-            if refusals:
-                raise ValueError(f"routing_replay='rollout' is not supported for this model: {'; '.join(refusals)}.")
+            reject_unreplayable_rollout_routing(
+                {layer.FAMILY for layer in injector.layers}, self.async_config.rollout_backend
+            )
         # The dense per-row path trims each row to its real span, and capture/arm must tile the same layout.
         self._replay_row_spans = self._trains_rows_densely
         reject_unsupported_routing_replay(

@@ -2,7 +2,7 @@
 
 import dataclasses
 import logging
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 
 from halo.configs.grpo_environmental import ReasoningCostArguments
 from halo.environments.episodes.episode_keys import ANSWER_KEY
@@ -13,9 +13,10 @@ from halo.environments.rollout_config import (
     SGLANG_BACKEND,
     VLLM_BACKEND,
 )
-from halo.models.moe.family_specs import find_moe_family_spec_for_config
+from halo.models.moe.family_specs import MoEFamilySpec, find_moe_family_spec_for_config
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.construction.training_args_overrides import uses_evaluation
+from halo.trainers.grpo.rounds.row_order import TOKEN_GLOBAL_LOSS_TYPES
 
 logger = logging.getLogger(__name__)
 
@@ -231,6 +232,37 @@ def reject_vespo_loss(args) -> None:
         )
 
 
+def reject_unmergeable_turn_rows(cfg, args) -> None:
+    """A merged row is exact only where the loss sums tokens over the round: a per-row mean would weigh a folded turn's
+    tokens by the merged row's length, and with no per-turn rows there is nothing to fold."""
+    if not cfg.merge_prefix_turn_rows:
+        return
+    if not cfg.train_on_sampled_tokens:
+        raise ValueError(
+            "merge_prefix_turn_rows: true needs train_on_sampled_tokens: true, whose per-turn rows it folds."
+        )
+    if args.loss_type not in TOKEN_GLOBAL_LOSS_TYPES:
+        raise ValueError(
+            f"merge_prefix_turn_rows: true, but loss_type={args.loss_type!r} averages each row on its own, so folding "
+            f"a turn into a longer row changes its tokens' weight. Use one of {TOKEN_GLOBAL_LOSS_TYPES}."
+        )
+
+
+def reject_inert_row_checkpoint(requested: bool, dense: bool, packed: bool) -> None:
+    """The row checkpoint wraps the dense path's one backbone call per row; packed or padded rows never take it."""
+    if not requested or (dense and not packed):
+        return
+    why = (
+        "packed_microbatch_tokens packs them"
+        if packed
+        else "that needs use_chunked_grpo_logprobs at per_device_train_batch_size 1 or under FA4"
+    )
+    raise ValueError(
+        f"checkpoint_dense_rows: true, but training rows do not forward one per backbone call ({why}), so no row "
+        "would be checkpointed. Unset it."
+    )
+
+
 def reject_unneutralized_forced_closes(forced_close_ids: tuple[int, ...] | None, is_correction: bool) -> None:
     """Forced closes would train with the episode's advantage and teach the model to stop closing its reasoning."""
     if forced_close_ids is not None and not is_correction:
@@ -438,4 +470,20 @@ def reject_unsupported_routing_replay(
             "which this config never runs (num_iterations=1, aligned accumulation, IS correction "
             "off, beta=0). Enable the IS correction (or beta/num_iterations>1) or set "
             "routing_replay='none'."
+        )
+
+
+def reject_unreplayable_rollout_routing(families: Iterable[MoEFamilySpec], rollout_backend: str) -> None:
+    """Refuse ``rollout`` replay of a family whose spec names ``rollout_backend`` among the backends that return none
+    of its routing (``rollout_routing_replay_refused_backends``)."""
+    refusals = sorted(
+        {
+            family.rollout_routing_replay_refusal
+            for family in families
+            if rollout_backend in family.rollout_routing_replay_refused_backends
+        }
+    )
+    if refusals:
+        raise ValueError(
+            f"routing_replay='rollout' is not supported for this model on {rollout_backend}: {'; '.join(refusals)}."
         )

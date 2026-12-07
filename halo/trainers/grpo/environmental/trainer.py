@@ -1,6 +1,7 @@
 """Async environmental GRPO trainer: multi-turn rollouts from Ray actors over vLLM or SGLang, weights synced
 back over NCCL. No CP (``logits_to_keep`` and global log-prob sums)."""
 
+import random
 from typing import Any
 
 import torch
@@ -23,11 +24,13 @@ from halo.trainers.grpo.environmental.async_rollouts import AsyncRolloutMixin
 from halo.trainers.grpo.environmental.environmental_rules import (
     reject_answerless_datasets,
     reject_inert_reasoning_terms,
+    reject_inert_row_checkpoint,
     reject_negative_reward_terms_under_maxrl,
     reject_off_policy_mask_threshold,
     reject_open_ended_tool_turns,
     reject_straddling_eval_groups,
     reject_straddling_train_groups,
+    reject_unmergeable_turn_rows,
     reject_unread_grpo_knobs,
     reject_unresolved_forced_closes,
     reject_unsupported_sampling_mask_replay,
@@ -46,6 +49,7 @@ from halo.trainers.grpo.environmental.rollout_metrics import RolloutMetricsMixin
 from halo.trainers.grpo.environmental.routing_replay import RoutingReplayMixin
 from halo.trainers.grpo.environmental.row_order import LengthOrderedRowsMixin
 from halo.trainers.grpo.environmental.step_batch import BatchBuildFence, StepBatchMixin
+from halo.trainers.grpo.environmental.task_sampling import TaskReplayMixin
 from halo.trainers.grpo.environmental.tool_call_watch import ToolCallParserWatch, build_tool_call_watch
 from halo.trainers.grpo.environmental.trajectory_tokenize import TrajectoryTokenizeMixin
 from halo.trainers.grpo.grpo_rules import (
@@ -85,6 +89,7 @@ def placeholder_reward_func(prompts, _completions, **_kwargs) -> list[float]:
 class DistributedAsyncEnvironmentalGRPOTrainer(
     OnPolicyGRPOInitMixin,
     StepBatchMixin,
+    TaskReplayMixin,
     PackedMicrobatchMixin,
     LengthOrderedRowsMixin,
     ImportanceSamplingMixin,
@@ -120,10 +125,15 @@ class DistributedAsyncEnvironmentalGRPOTrainer(
     _rollout_routing_replay = False
     _replay_row_spans = False
     _tool_call_watch: ToolCallParserWatch | None = None
+    # Whether the environment draws a training group's context, and the training rounds that drew one, so two rounds
+    # extracted at one step draw apart.
+    _draws_group_context = False
+    _group_context_rounds = 0
 
     def __init__(self, *args, **kwargs):
         self.async_config = kwargs.pop("async_config", None) or AsyncRolloutConfig()
         self._use_chunked_grpo_logprobs = self.async_config.use_chunked_grpo_logprobs
+        self._checkpoints_dense_rows = self.async_config.checkpoint_dense_rows
         self._log_phase_times = self.async_config.log_phase_times
         _, kwargs = self._begin_on_policy_init(args, kwargs)
         self._environment_spec, self._env_config_dict = _resolve_environment_spec(
@@ -133,6 +143,7 @@ class DistributedAsyncEnvironmentalGRPOTrainer(
         )
         # Read off the env instance, not the config dict: the class owns its defaults and validation.
         self._group_random_effort = self._rollout_env.reasoning_effort == RANDOM_REASONING_EFFORT
+        self._draws_group_context = self._rollout_env.DRAWS_GROUP_CONTEXT
         reject_unverified_carried_reasoning(self._rollout_env, self.async_config.rollout_backend)
         if not self.async_config.rollout_thinking:
             self._rollout_env.reject_settings_without_thinking()
@@ -162,12 +173,14 @@ class DistributedAsyncEnvironmentalGRPOTrainer(
         reject_answerless_datasets(self._rollout_env, self.train_dataset, self.eval_dataset)
         reject_inert_reasoning_terms(self.async_config, self._rollout_env, self._level_reasoning_terms)
         self._configure_rollout_state()
+        self._configure_task_replay()
         self._configure_importance_sampling()
         reject_unread_grpo_knobs(self.args)
         self._init_async_state()
         self._finish_on_policy_init()
         self._configure_phase_timers()
         self._configure_row_span_stash()
+        reject_inert_row_checkpoint(self._checkpoints_dense_rows, self._trains_rows_densely, self._packs_microbatches)
         self._install_adapter_sync()
         # After _configure_distributed_modes (needs the EP layers); eager, so an unsupported setup fails now.
         self._routing_injector = self._build_routing_replay_injector(self.async_config.routing_replay)
@@ -218,6 +231,7 @@ class DistributedAsyncEnvironmentalGRPOTrainer(
         # Ahead of the balance gate, which refuses both beside it: here each is refused on its own.
         reject_off_policy_mask_threshold(self.args)
         reject_vespo_loss(self.args)
+        reject_unmergeable_turn_rows(cfg, self.args)
         if cfg.balance_token_mass:
             reject_unbalanceable_token_mass(self.args)
         self._arm_update_breaker()
@@ -264,6 +278,8 @@ class DistributedAsyncEnvironmentalGRPOTrainer(
         episodes = self.eval_split_rows(len(inputs))
         # One rollout per row: TRL's RepeatSampler already expanded each prompt num_generations times.
         expanded_prompts, expanded_contexts = self._extract_prompts_and_contexts(inputs[:episodes])
+        if mode == "train" and self._draws_group_context:
+            self._stamp_group_contexts(expanded_contexts)
         # Before the rollout: an unusable prompt would cost a full round and fail first inside a Ray actor.
         self._batch_errors.reject()
 
@@ -275,7 +291,7 @@ class DistributedAsyncEnvironmentalGRPOTrainer(
         with profiling_context(self, "rollout_acquire"), self._phase_timers.span(Phase.ROLLOUT, "host"):
             rollout_results = None
             if prefetches:
-                rollout_results = self._acquire_prefetched_round()
+                rollout_results = self._acquire_prefetched_round(expanded_prompts, expanded_contexts)
 
             # A wedged prefetch is fenced before the synchronous fallback: peers that hit are already
             # waiting here, and a full fallback round can outlast DIST_NCCL_TIMEOUT_MINUTES.
@@ -287,7 +303,7 @@ class DistributedAsyncEnvironmentalGRPOTrainer(
 
         # Popped prefetch_depth steps later, that many steps stale (the IS ratio corrects it); a cold round
         # rolls out twice.
-        if prefetches:
+        if prefetches and not self._prefetch_submits_first:
             self._submit_for_prefetch(expanded_prompts, expanded_contexts)
 
         # Every TP/ETP group rank tokenizes the leader's rollouts (a follower passes ``None``), or the in-forward
@@ -322,6 +338,29 @@ class DistributedAsyncEnvironmentalGRPOTrainer(
         if self._group_random_effort:
             self._stamp_group_efforts(prompts, contexts)
         return prompts, contexts
+
+    def _stamp_group_contexts(self, contexts: list[dict | None]) -> None:
+        """The environment's draw for each training group (an organization's budget and deadline) on every member, under
+        a member's own non-null columns: a per-episode draw would enter the advantage. Seeded by the run's seed, the
+        step, the rank and the round: nothing to checkpoint, and a resumed run draws afresh."""
+        group = self.num_generations or 1
+        if len(contexts) % group != 0:
+            self._batch_errors.record(
+                f"rollout context count ({len(contexts)}) is not a multiple of the group size ({group}); group-level "
+                f"context draws require whole groups per rank."
+            )
+            return
+        step = self.state.global_step
+        rng = random.Random(f"{self.args.seed}:{step}:{self.accelerator.process_index}:{self._group_context_rounds}")
+        self._group_context_rounds += 1
+        for start in range(0, len(contexts), group):
+            drawn = self._rollout_env.resolve_group_context(step, rng)
+            for i in range(start, start + group):
+                ctx = contexts[i] or {}
+                for key, value in drawn.items():
+                    if ctx.get(key) is None:
+                        ctx[key] = value
+                contexts[i] = ctx
 
     def _stamp_group_efforts(self, prompts: list[str], contexts: list[dict | None]) -> None:
         """One draw per generation group, since a per-episode draw would enter the advantage, which compares siblings

@@ -57,6 +57,8 @@ ROUTER_BALANCING_BIASES_FILE = "router_balancing_biases.pt"
 # Per-layer, per-expert routed token slots over the run, beside each checkpoint (MoELoadMetricsBase).
 MOE_EXPERT_TOKEN_COUNTS_FILE = "moe_expert_token_counts.json"
 REFERENCE_LOGPS_FILE = "reference_logps.pt"
+# The PLR task sampler's scores, draw history and random state (task_sampling: plr).
+TASK_REPLAY_FILE = "task_replay.pt"
 # An output_dir entry the run keeps beside its checkpoints and never exports, like the Trainer's Hub push.
 RUN_INTERNAL_PREFIX = "_"
 # The gradient-checkpointing plan record a run keeps in its output_dir root, beside the final model.
@@ -102,8 +104,8 @@ WEIGHT_FILE_SUFFIXES = (".safetensors", ".bin", ".pt")
 # Skipped by the aux copy.
 FOREIGN_EXPORT_SUFFIXES = (".pth", ".gguf", ".h5", ".msgpack", ".onnx", ".onnx_data", ".tflite", ".ot", ".mlmodel")
 # Resume state exempt from the weight skip, by name and by prefix: losing one restarts the LR schedule,
-# zeroes the router biases, re-draws every shuffle or skips a pending prefetch batch.
-RESUME_SIDECAR_FILES = (SCHEDULER_STATE_FILE, ROUTER_BALANCING_BIASES_FILE, REFERENCE_LOGPS_FILE)
+# zeroes the router biases, re-draws every shuffle, forgets the task replay's scores or skips a pending prefetch batch.
+RESUME_SIDECAR_FILES = (SCHEDULER_STATE_FILE, ROUTER_BALANCING_BIASES_FILE, REFERENCE_LOGPS_FILE, TASK_REPLAY_FILE)
 RESUME_SIDECAR_PREFIXES = ("rng_state", PREFETCH_PENDING_PREFIX)
 # Vendor dumps of the same weights (gpt-oss ``original/``, ``metal/``); exact names, since
 # ``original_adapter_config/`` must be kept.

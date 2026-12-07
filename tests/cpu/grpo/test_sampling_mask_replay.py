@@ -1,10 +1,12 @@
 #!/usr/bin/env python
 """The sampler-cut replay: every chunked scoring pass renormalizes the policy over the engine's kept set, on every row
 path and through the gradient; vLLM's flat candidates parse with the cut's removed slots unused; the config, rules and
-batch fence refuse what the replay cannot read; Gemma 4's sibling router replays through its EP layer."""
+batch fence refuse what the replay cannot read; Gemma 4's sibling router replays through its EP layer, and rollout
+replay of it is refused only on the backend that returns none of its routing."""
 
 import base64
 import types
+from typing import get_args
 
 import numpy as np
 import pytest
@@ -14,8 +16,11 @@ from transformers.models.gemma4.modeling_gemma4 import Gemma4TextRouter
 
 from halo.configs.grpo_environmental import AsyncRolloutConfig
 from halo.distributed.expert_parallel.families.gemma4 import EPGemma4MoELayer
+from halo.distributed.expert_parallel.families.roster import MOE_LAYER_MAP
 from halo.environments.episodes.candidate_logprobs import parse_vllm_candidates
+from halo.environments.rollout_config import RolloutBackend
 from halo.trainers.grpo.environmental.environmental_rules import (
+    reject_unreplayable_rollout_routing,
     reject_unsupported_sampling_mask_replay,
     reject_unsupported_score_centering,
 )
@@ -265,9 +270,25 @@ def test_an_armed_router_gates_the_forced_picks_from_its_live_probabilities():
     assert total == 5 and flipped == 5
 
 
-def test_rollout_replay_of_gemma_is_refused_with_the_reason():
+def test_rollout_replay_of_gemma_is_refused_on_sglang_with_the_reason():
     assert EPGemma4MoELayer.FAMILY.supports_routing_replay
-    assert "num_experts_per_tok" in EPGemma4MoELayer.FAMILY.rollout_routing_replay_refusal
+    with pytest.raises(ValueError, match="on sglang: .*num_experts_per_tok"):
+        reject_unreplayable_rollout_routing({EPGemma4MoELayer.FAMILY}, "sglang")
+
+
+def test_rollout_replay_of_gemma_passes_on_vllm():
+    """vLLM's capturer reads Gemma 4's ``top_k_experts`` and its custom router reaches the capture hook."""
+    reject_unreplayable_rollout_routing({EPGemma4MoELayer.FAMILY}, "vllm")
+
+
+def test_every_rollout_replay_refusal_names_rollout_backends_and_says_why():
+    """The gate compares these names with ``rollout_backend``, so a misspelt one would lift the refusal silently."""
+    families = {cls.FAMILY for cls in set(MOE_LAYER_MAP.values())}
+    for family in families:
+        assert bool(family.rollout_routing_replay_refusal) == bool(family.rollout_routing_replay_refused_backends)
+    named = {backend for family in families for backend in family.rollout_routing_replay_refused_backends}
+    unknown = sorted(named - set(get_args(RolloutBackend)))
+    assert not unknown, f"not rollout backends: {unknown}"
 
 
 if __name__ == "__main__":
