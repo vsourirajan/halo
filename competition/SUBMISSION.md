@@ -32,7 +32,17 @@ count, model, sequence length, batch size, seed, repeats. Then one line per meas
 
 ## What it builds on
 
-<!-- Anyone else's published work you reused, with links, or "nothing". The same entries as builds_on. -->
+- **Avalon M1**: the CEO/specialist agent-organization harness (plan mode, hiring, channels, reports, shared archive) that RLCR trains.
+- **RLCR**, reinforcement learning from collective rewards ([arXiv:2611.32539](https://arxiv.org/abs/2611.32539)), which builds on Avalon M1: one organization-level reward and advantage for every agent's turn, the derived-latency deadline, PLR task sampling.
+- **An existing Halo port of RLCR** (`environment_type: organization`, `task_sampling: plr`), replayed unchanged as this submission's first four commits.
+- **NVIDIA NeMo Gym.** The litmus_agent environment's grader, ported as `halo/environments/tasks/litmus_grader.py` (the `litmus` environment the organization plays), and the `nvidia/Nemotron-RL-litmus-bench-v0.1` dataset (train/test splits).
+- **R3, Rollout Routing Replay** (*Stabilizing MoE Reinforcement Learning by Aligning Training and Inference Routers*). Replays the rollout engine's routed experts in the trainer; extended here to Gemma 4's sibling router on vLLM.
+- **Score centering**, [arXiv:2609.20807](https://arxiv.org/abs/2609.20807), Appendix A. Centers each token's score over the sampler's top-K candidates; the candidates are served from vLLM here.
+- **Beam technical report** (Reflection AI). A linear token cost on final-answer length alongside an effort-scaled reasoning budget; the reasoning-length cost arm follows it for efficient reasoning.
+- **DeepSeek-V3.2 technical report.** Keep Sampling Mask: replay the rollout sampler's top-k/top-p truncation in the trainer, which the sampler-cut replay implements.
+- **MaxRL**, [arXiv:2602.02710](https://arxiv.org/abs/2602.02710). The advantage `(r − mean) / mean`, which weighs hard prompts up; used through Halo's `use_maxrl` in a Litmus arm.
+
+What this submission adds on top: `merge_prefix_turn_rows` (fold an agent's prefix-extending turns into one training row) and `checkpoint_dense_rows` (recompute each dense row's backbone forward in the backward), which bound an organization's training memory by its longest row instead of its turn count.
 
 ## Limits
 

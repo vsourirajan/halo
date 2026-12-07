@@ -88,6 +88,7 @@ The runs are the examples under `examples/grpo/environmental/inkling2/vllm/`:
 |---|---|---|
 | `inkling2-small-exam-qa-attention-lora-ep2.yaml` | r16 on the text tower's q/k/v/r/o | `qkvr`, `wo_ud` |
 | `inkling2-small-exam-qa-expert-lora-ep2.yaml` | r8 on `o_proj.linear` and the routed experts | all |
+| `inkling2-small-exam-qa-organization-attention-lora-ep2.yaml` | as the attention run, as an agent [organization](../training-methods/async-grpo/environments/organizations.md) | `qkvr`, `wo_ud` |
 
 The trainer and the server read the release directory and the adapter directory at the same paths: the server loads each version from the path the trainer published it at, and the trainer matches the server's base by its path. A launch outside `make` passes both:
 

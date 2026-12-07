@@ -99,6 +99,31 @@ pinned host memory instead crosses PCIe twice before the NIC sees it: 19–24 GB
 staged on the device (8× B300 nodes over EFA; the vLLM rate measured on vLLM 0.26.0, the SGLang rate
 measured on SGLang 0.5.17).
 
+On vLLM a chunk after the first goes out without the trainer waiting for the engine's reply, which it reads before
+declaring the next chunk or closing the update (`OVERLAPS_CHUNK_LANDING`): the trainer gathers chunk k+1 while the
+engine loads chunk k, and the engine still holds one declare at a time. A rejection read that late leaves the engine
+paused, as any mid-stream failure does, and an abort logs it; the first chunk is awaited at once, so its failure stays
+replayable. A vLLM `single_group` overlaps the same way: the trainer gathers the next chunk once the broadcast is done
+and reads every server's reply before the next declare. SGLang waits on every chunk.
+
+Under `per_server` on vLLM a chunk after each server's first is also sent from a thread of its own
+(`HALO_WEIGHT_SYNC_BACKGROUND_SEND`, on by default): the trainer goes on gathering and snapshotting the next chunk
+while the broadcast and the landing of this one run, and waits for it before the next chunk or the close. That holds
+one more chunk's snapshots on the forwarding GPU. A failure of that send fails the sync at the next chunk or the
+close, unreplayable as any chunk after the first is. `0` sends every chunk in line.
+
+The engine's own loading paces each chunk once the transfer keeps up: vLLM posts the receive of the next packed
+buffer only after `load_weights` returns on the last one. Three runtime patches (`docker/vllm/runtime_patches/`) cut
+that time on the prebuilt image, which needs no rebuild: mount the directory and put it first on `PYTHONPATH`, as
+`docker-compose.vllm.yml` does (`/opt/halo_runtime_patches:/opt/vllm_patches:/opt/nccl_compat`); its
+`sitecustomize` runs the image's own first. A fused `[E, N, K]` expert bank whose experts are all local and
+unquantized loads in one call of its weight loader, not one per expert, through the loader's 3-D path, which narrows
+each TP rank's slice as the per-expert load does. The tied-embedding scan every update's `AutoWeightsLoader` repeats
+is memoized per model. Every layer with no quantization pass after loading (an unquantized linear, a norm) loads in
+place on its live storage, where layerwise reload would move it to the meta device, buffer its loads, replay them
+into fresh storage and copy that back (`HALO_VLLM_LAYERWISE_IN_PLACE=0` on the server restores that path). A patch
+whose vLLM source moved upstream logs a warning and leaves the stock code.
+
 The sync's expert gather delivers each layer to the forwarding rank alone, over the EP group's ring
 (`gather_cat_to_rank`: SUM-reduced byte windows, bit exact, one window on every other rank), so no other rank
 assembles a layer. A ring reduce moves about as many bytes per link as an all-gather; the gain is the absent assembly

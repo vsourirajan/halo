@@ -12,6 +12,7 @@ Per-axis support: [Compatibility matrix](README.md#compatibility-matrix).
 - Routing input: pre-normalized weights from the sibling router (per-expert-scaled, not raw logits).
 - Activation: tanh-GeGLU (fused gate_up), run through the fused Triton kernel (`halo/kernels/fused_glu.py`) when the activation is the genuine `gelu_pytorch_tanh`; logged as `glu_combine=gelu_tanh`.
 - Norms: `Gemma4RMSNorm` (scaled and weightless) runs torch's fused `F.rms_norm`, which normalizes and multiplies the weight in fp32 and casts once, in Gemma's own order. The Liger spec takes the norm role from upstream with `rms_norm_kernel="native"` and `rms_norm_casting_mode="gemma"`.
+- Rotary: the text attention's `apply_rotary_pos_emb` runs on `halo/kernels/rotary.py` (installed by `halo/models/families/gemma4.py`), one launch per direction for each query and key, rounding where upstream's bf16 ops round, so it matches them bit for bit; the graph keeps only the cos and sin tables. `HALO_FUSED_ROTARY=0` runs upstream's.
 - Liger: every decoder layer keeps a dense `Gemma4TextMLP` beside its experts, which the EP layer never touches. Halo's delegating spec fuses it (`geglu`, probing the activation the same way) so it stays fused under EP, and takes the norms as above; upstream's `gemma4_text` applier serves the fused loss.
 
     The fused loss is forced off for `Gemma4ForConditionalGeneration` checkpoints, whose own head runs ([Liger Kernels](../optimization/liger-kernels.md#fused-loss-under-a-multimodal-wrapper)).
@@ -60,10 +61,11 @@ pinned engines read it ([Exported `config.json`](../reference/checkpoints.md#exp
 Both pinned engines read the fused expert pair the gather emits, so RL weight sync runs on either
 `rollout_backend`. On SGLang it needs this repo's image: the router folds `scale` into its norm once
 behind a latch, so a synced router weight would never reach routing, and `Dockerfile.sglang` patches
-that (`docker/sglang/patches/`). Neither engine captures Gemma 4's routing, so it replays under
-`routing_replay: recompute` only ([Routing replay](../training-methods/async-grpo/objective.md#routing-replay)): the EP
-layer rewrites the sibling router's output, gating the recorded picks from the router's live probabilities
-([Rollout Servers](../infrastructure/rollout-servers.md#which-families-each-engine-serves)).
+that (`docker/sglang/patches/`). Routing replay rewrites the sibling router's output in the EP layer, gating the
+recorded picks from the router's live probabilities ([Routing replay](../training-methods/async-grpo/objective.md#routing-replay)).
+`routing_replay: rollout` needs vLLM (`VLLM_ENABLE_R3=1`), whose capturer reads `top_k_experts`; SGLang's exits at
+start on a config without `num_experts_per_tok`, so the trainer refuses `rollout` there and `recompute` is the
+SGLang option ([Rollout Servers](../infrastructure/rollout-servers.md#which-families-each-engine-serves)).
 
 ## Configs
 

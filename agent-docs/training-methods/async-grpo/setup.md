@@ -181,6 +181,28 @@ The same file carries the run's halting counters, so a resume at another world s
 
 ![Two rollout servers with prefetch: step time is sync + max(round, update)](../../assets/diagrams/environmental_grpo_multi_server.png)
 
+## Task sampling
+
+`task_sampling: plr` replaces the shuffled pass over the dataset with prioritized level replay, as RLCR trains
+([arXiv:2611.32539](https://arxiv.org/abs/2611.32539)). `TaskReplaySampler` (`halo/data/task_replay.py`) keeps TRL's
+round layout: a round's distinct tasks, each `num_generations` times, the round repeated over its micro-steps. It draws
+a round only when the dataloader reaches it.
+
+- Tasks never drawn come first, uniformly, so the first pass covers the dataset once.
+- After that a task is drawn with weight `(1 - plr_staleness) * rank-priority + plr_staleness * staleness-priority`.
+  The rank priority is `rank ** (-1 / plr_temperature)` over the tasks' scores, with tied scores sharing their mean
+  rank, and the staleness priority is the rounds since the task's last draw. Both are normalized.
+- A task's score is the EMA (`plr_score_ema` on the newest) of its group's mean absolute advantage over the valid
+  members. A group whose members all scored alike, dropped as degenerate, scores 0.
+- The tasks of the last `plr_inflight_rounds` rounds are not drawn again while their groups are still unscored, which
+  prefetch delays by its depth.
+
+Every rank merges the round's scores over the world before its next draw (`combine_across_ranks`), so every rank draws
+the same tasks. The trainer numbers the train split's rows in a `task_index` column, which the trajectories carry back
+in their context. A checkpoint saves the sampler's scores, draw history and random state as `task_replay.pt`.
+`ignore_data_skip` is set, because skipping batches on resume would draw rounds that never train. A PLR run resumed
+from a checkpoint without the file is refused.
+
 ## Multi-node
 
 Point `ray_address` at the cluster head ([Ray Cluster](../../infrastructure/ray.md#multi-node)) and give each

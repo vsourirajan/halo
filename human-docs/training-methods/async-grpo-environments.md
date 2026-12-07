@@ -19,8 +19,11 @@ advantage, and the loss drives the optimizer step](../../agent-docs/assets/diagr
 
 `environment_type` picks one: `react_math` and `react_search` (plain-text actions), `native_math`,
 `native_coding` and `native_combined` (native tool calls), `qa_search`, `exam_qa`, `swe` (an
-edit-run-test loop over a workspace), `code_contests`, `codeforces`, or `mcp` (whatever tools an MCP
-server advertises). Your own environment class registers alongside these
+edit-run-test loop over a workspace), `code_contests`, `codeforces`, `mcp` (whatever tools an MCP
+server advertises), or `organization` (a CEO and its hired specialists playing one of the native tool-use
+tasks together on one reward;
+[Organizations](../../agent-docs/training-methods/async-grpo/environments/organizations.md) ↗). Your own
+environment class registers alongside these
 ([Custom Environments](../../agent-docs/training-methods/async-grpo/environments/custom.md) ↗). The
 [registry](../../agent-docs/training-methods/async-grpo/environments/README.md#registry) ↗ lists each
 one's tools and turn budget. An environment that grades against `answer` refuses a dataset without that

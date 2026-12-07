@@ -100,6 +100,12 @@ The trainer builds one row per assistant turn from the engine's sampled ids ([Tr
 
 To log per-episode diagnostics, override `rollout_metrics(trajectory) -> dict[str, float]` and merge `super().rollout_metrics(trajectory)`; keys log under their full paths (`outcome/*`, `episode/*`). A string stamped under a slice name in `trajectory.info["slices"]` (`{"language": "cpp"}`) splits the `episode/*` keys as `<slice>/<value>/*` ([Logged metrics](../monitoring.md#logged-metrics)).
 
+To condition a training group on one draw its members share, set `DRAWS_GROUP_CONTEXT = True` and override `resolve_group_context(step, rng) -> dict`. The trainer calls it once per generation group of each training round, with the optimizer step and a seeded `random.Random`. It stamps the returned columns on every member's context, under the member's own non-null columns. A draw per episode would enter the advantage, which compares siblings under one conditioning. Eval rounds are not stamped, so the environment's own per-row resolution applies there. [Organizations](organizations.md) draws its budget and deadline this way.
+
+## Several conversations per episode
+
+An environment whose episode holds several conversations at once, one per agent, inherits `EpisodePlayerMixin` (`halo/environments/rollouts/episode_loop.py`) and implements `play()`. `play_episode` hands such an environment the whole episode, in the Ray actor and the eval runner alike. Its `request_turn` takes `tools=` per request, which replaces `get_tools_schema()` for that request. The trajectory it returns still trains one row per assistant turn, so every turn must carry its engine's prompt ids and the class sets `rewrites_history_in_view = True`. [Organizations](organizations.md) is the built-in one.
+
 ## Dataset
 
 ```python

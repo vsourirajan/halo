@@ -1,0 +1,93 @@
+# Environmental GRPO — Inkling-2-Small as an agent organization (RLCR) on WebInstruct-verified exam QA, LoRA r16 on
+# the text tower's attention over the release's frozen NVFP4/MXFP8 experts, EP=2. A CEO and up to eight hired
+# specialists run the same policy, coordinate through a message board under a 30-minute derived-latency deadline, and
+# every sampled turn of every agent trains on the organization's one advantage:
+# agent-docs/training-methods/async-grpo/environments/organizations.md
+# Serve as the attention-LoRA exam QA example does (agent-docs/models/inkling2.md#rollouts): its server's
+# --enable-auto-tool-choice --tool-call-parser inkling --return-tokens-as-token-ids carry the organization's tool
+# calls and the per-turn prompt ids its rows train on (train_on_sampled_tokens, on by default). Launch:
+#   CUDA_VISIBLE_DEVICES=0,1 halo launch grpo/environmental <this config> --nproc 2 \
+#     --model_name_or_path=<release dir> --rollout_adapter_dir=<adapter dir>
+
+# --- Model ---
+model_name_or_path: thinkingmachines/Inkling-2-Small  # at launch, the local release directory the server serves
+pad_token: "<|endoftext|>"  # the release's tokenizer names no pad (nor eos) token; padded batch rows need one
+
+# --- Parallelism (2 train GPUs: EP=2, one dispatch group; the experts stay in their shipped precision) ---
+expert_parallel_size: 2
+frozen_quantized_experts: true
+moe_balancing: none
+
+# --- LoRA (the default r=16, alpha 32, on the text tower's attention; the vision tower's attention also names q/k/v_proj) ---
+use_peft: true
+lora_dropout: 0.0
+lora_target_modules: '.*language_model\.layers\.\d+\.self_attn\.(q_proj|k_proj|v_proj|relative_position_bias|o_proj)\.linear'
+
+# --- Environment: the organization plays one exam_qa episode, whose grade is its objective. Every sampled turn is a
+# training row holding its agent's whole context, and one organization's rows share one packed micro-batch, so the
+# turns and the contexts are bounded here: 48 turns of all agents together, 12 per agent, compaction past 12K tokens ---
+environment_type: organization
+max_turns: 48
+environment_kwargs:
+  task_environment: exam_qa
+  time_cap_seconds: 1800
+  max_agent_turns: 12
+  underhire_penalty: 0.02
+  malformed_call_token_penalty: 1.0e-4
+  failed_call_token_penalty: 5.0e-5
+  compaction_trigger_tokens: 12288
+  compaction_summary_tokens: 2048
+  compaction_keep_tokens: 6144
+
+# --- Rollout server (adapter sync; the default backend and URL, vllm at http://localhost:8000) ---
+rollout_adapter_sync: true
+rollout_adapter_dir: /mnt/adapters  # the adapter directory at launch
+rollout_connection_timeout: 600.0
+request_timeout: 300.0
+rollout_actor_budget: 16
+max_concurrent_rollouts: 16
+rollout_temperature: 1.0
+rollout_top_p: 1.0
+rollout_max_tokens: 2048
+enable_prefetch: false
+
+# --- Dataset ---
+dataset:
+- TIGER-Lab/WebInstruct-verified
+test_size: 0.01
+prompt_field: question
+max_prompt_length: null
+
+# --- GRPO (RLCR's CISPO with its importance-weight cap of 5; group-scaled advantages and the degenerate-group drop
+# are the defaults; the std floor keeps a group whose organizations differ only by a penalty from scaling it to +-1) ---
+num_generations: 4
+beta: 0.0
+loss_type: cispo
+epsilon_high: 5.0
+scale_rewards_std_floor: 0.1
+
+# --- Training ---
+# One organization's rows share its packed micro-batch slot, past packed_microbatch_tokens where they outgrow it:
+# agent-docs/training-methods/async-grpo/environments/organizations.md#reward
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 4  # 4 organizations per rank, one group of num_generations
+use_chunked_grpo_logprobs: true  # packing needs it; the full-logits head would hold fp32 [rows, width, 201024] planes
+packed_microbatch_tokens: 8192
+max_train_row_tokens: 16384  # past the compacted context and a reply; a turn whose context outgrows it leaves the batch
+loss_forward_importance_weights: true  # the importance weights from the loss forward, not a separate scoring pass
+num_train_epochs: 1.0
+learning_rate: 2.0e-05
+lr_scheduler_type: cosine
+warmup_steps: 10
+gradient_checkpointing_kwargs:
+  use_reentrant: true   # a MoE runs reentrant GC (the trainer force-promotes false)
+
+# --- Output ---
+output_dir: checkpoints/env-grpo-inkling2-small-exam-qa-organization-attention-lora-ep2
+save_steps: 100
+save_total_limit: 3
+
+# --- Logging ---
+logging_steps: 1
+logging_first_step: true
+log_phase_times: true   # where each step's time goes: phase_time/<phase>_s
