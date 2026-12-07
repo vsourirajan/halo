@@ -1,15 +1,13 @@
 #!/usr/bin/env python
-"""Authentic Hard v3 oracle task generators (5 proven high-headroom medicinal-chemistry & drug-discovery families).
-
-Design principles calibrated from Gemma 4 26B Pass@8 profiling (74k v1 episodes + 290-row Hard v2 pilot):
-1. Zero SMILES/descriptor contradictions: every molecule record carries exact, unmodified RDKit descriptors
-   computed from real ChEMBL molecules (bucketed by true properties, never overwritten).
-2. Natural medicinal-chemistry R&D briefings directly in Python: zero leaked benchmark labels (no 'SMDD Type X'
-   or 'TR-00046'), zero Python syntax in prose, zero textbook formula spoon-feeding (LE, LLE, 3D unit-vector
-   projection), and zero LLM rewriter logical corruption ('and' -> 'or').
-3. Binding information/budget constraints: >25-row KB tables (forcing targeted filtering past Halo's 25-row view
-   cap), strict sub-linear assay budgets without hinting triage order, and SMILES-only functional-group inspection.
-"""
+"""Authentic Hard v3 oracle task generators (5 proven high-headroom medicinal-chemistry & drug-discovery families)
+with full per-episode parametric & structural randomization:
+- Zero SMILES/descriptor contradictions (100% unmodified RDKit descriptors from real ChEMBL molecules).
+- Randomized site counts (3-5), 3D geometry modes (vector projection vs weighted centroid), region names,
+  epistasis thresholds & ranking objectives (binding vs Tm), 15 SAR rules, randomized lead-opt primary
+  liabilities (cyp3a4 / herg / cl_int) & analog counts (8-9), and 7 unambiguous SMILES functional-group screens
+  with randomized LE/LLE/cl_int cutoffs & ranking objectives.
+- >25-row KB tables (28-45 rows) forcing targeted filtering past Halo's 25-row return cap.
+- Designed to pair with guarded Nebius ``gpt-oss-120b`` persona rewriting + ``reflection/beam`` verification."""
 
 from __future__ import annotations
 
@@ -33,13 +31,15 @@ from scripts.environments.preparation.drug_discovery.scaffolds import (
 if HAS_RDKIT:
     from rdkit import Chem
 
-    _AMBIGUOUS_AMIDE_SMARTS = (
-        Chem.MolFromSmarts("[#7]C(=O)[#7]"),   # urea
-        Chem.MolFromSmarts("[#8]C(=O)[#7]"),   # carbamate
+    _AMBIGUOUS_FG_SMARTS = (
+        Chem.MolFromSmarts("[#7]C(=O)[#7]"),      # urea
+        Chem.MolFromSmarts("[#8]C(=O)[#7]"),      # carbamate
         Chem.MolFromSmarts("[#7]S(=O)(=O)[#7]"),  # sulfamide
     )
+    _NITRILE_SMARTS = Chem.MolFromSmarts("[CX2]#[NX1]")
 else:
-    _AMBIGUOUS_AMIDE_SMARTS = ()
+    _AMBIGUOUS_FG_SMARTS = ()
+    _NITRILE_SMARTS = None
 
 
 @functools.lru_cache(maxsize=None)
@@ -50,7 +50,16 @@ def _is_unambiguous_fg(smiles: str) -> bool:
     mol = Chem.MolFromSmiles(smiles)
     if mol is None:
         return False
-    return not any(mol.HasSubstructMatch(pat) for pat in _AMBIGUOUS_AMIDE_SMARTS)
+    return not any(mol.HasSubstructMatch(pat) for pat in _AMBIGUOUS_FG_SMARTS)
+
+
+@functools.lru_cache(maxsize=None)
+def _has_nitrile(smiles: str) -> bool:
+    if not HAS_RDKIT or _NITRILE_SMARTS is None:
+        return "C#N" in smiles or "N#C" in smiles
+    mol = Chem.MolFromSmiles(smiles)
+    return bool(mol is not None and mol.HasSubstructMatch(_NITRILE_SMARTS))
+
 
 V3_TASK_FAMILIES: tuple[str, ...] = (
     "pocket_pharmacophore_3d",
@@ -60,7 +69,6 @@ V3_TASK_FAMILIES: tuple[str, ...] = (
     "smiles_admet_efficiency",
 )
 
-# Realistic medicinal-chemistry R&D programs rotated across rows for authentic context and prompt diversity.
 _PROGRAMS: tuple[dict[str, str], ...] = (
     {"target": "LRRK2 kinase", "indication": "Parkinson's disease", "modality": "oral CNS-penetrant"},
     {"target": "TYK2 JH2 pseudokinase", "indication": "moderate-to-severe plaque psoriasis", "modality": "once-daily oral"},
@@ -74,6 +82,10 @@ _PROGRAMS: tuple[dict[str, str], ...] = (
     {"target": "WEE1 kinase", "indication": "high-grade serous ovarian cancer", "modality": "selective oral"},
     {"target": "RIPK1 kinase", "indication": "ulcerative colitis", "modality": "peripherally restricted oral"},
     {"target": "KAT6A acetyltransferase", "indication": "ER+/HER2- metastatic breast cancer", "modality": "oral small-molecule"},
+    {"target": "USP1 deubiquitinase", "indication": "BRCA-mutant breast cancer", "modality": "oral small-molecule"},
+    {"target": "ROCK2 kinase", "indication": "idiopathic pulmonary fibrosis", "modality": "selective oral"},
+    {"target": "DGKA kinase", "indication": "checkpoint-refractory solid tumors", "modality": "immuno-oncology oral"},
+    {"target": "MAT2A", "indication": "MTAP-null glioblastoma", "modality": "brain-penetrant oral"},
 )
 
 _ROTATED_FORMATS: tuple[tuple[str, str], ...] = (
@@ -92,28 +104,18 @@ def _pick_format(rng: random.Random) -> tuple[str, str]:
     return rng.choice(_ROTATED_FORMATS)
 
 
-def _sample_matching(
-    rng: random.Random,
-    pool: list[dict[str, Any]],
-    predicate,
-    k: int,
-    *,
-    exclude_smiles: set[str] | None = None,
-) -> list[dict[str, Any]]:
-    excl = exclude_smiles or set()
-    eligible = [m for m in pool if m["smiles"] not in excl and predicate(m)]
-    if len(eligible) < k:
-        raise RuntimeError(f"Insufficient real molecules matching predicate: need {k}, found {len(eligible)}")
-    return rng.sample(eligible, k)
-
-
 def _build_pocket_pharmacophore_3d(
     rng: random.Random, pool: list[dict[str, Any]], idx: int, tag: str = "V3"
 ) -> dict[str, Any]:
-    """4 conserved orthosteric contacts + 36 distractors (40-row KB table > 25-row return cap!).
-    Non-axis-aligned unnormalized 3D direction vectors, tol = 0.75 A, no pasted projection formula."""
+    """Randomized 3/4/5 conserved binding-site contacts inside a 40-row KB table (>25-row cap!).
+    Alternates between 3D vector projection and 3-anchor weighted centroid geometry + randomized region names."""
     prog = _pick_program(rng)
     cx, cy, cz = round(rng.uniform(-25, 45), 2), round(rng.uniform(-25, 45), 2), round(rng.uniform(-25, 45), 2)
+    n_sites = rng.choice([3, 4, 5])
+    geo_mode = rng.choice(["vector_projection", "weighted_centroid"])
+    target_region = rng.choice(["orthosteric_core", "hinge_cleft", "catalytic_pocket", "selectivity_pocket"])
+    tol = rng.choice([0.70, 0.75, 0.80])
+
     triplets = [
         ("Donor", "ASP", "Acceptor", 2.95),
         ("Acceptor", "LYS", "Donor", 3.05),
@@ -122,65 +124,111 @@ def _build_pocket_pharmacophore_3d(
         ("Cation", "GLU", "Anion", 3.15),
         ("Anion", "ARG", "Cation", 3.10),
     ]
-    chosen = rng.sample(triplets, 4)
+    chosen = rng.sample(triplets, n_sites)
     expected_points: list[dict[str, Any]] = []
     residues: list[dict[str, Any]] = []
-    offsets = [(3.4, -2.1, 1.7), (-3.1, 2.7, -1.5), (1.2, 3.3, 2.8), (-1.8, -2.9, 2.4)]
+    offsets = [(3.4, -2.1, 1.7), (-3.1, 2.7, -1.5), (1.2, 3.3, 2.8), (-1.8, -2.9, 2.4), (2.6, 1.4, -3.0)]
 
-    for k, ((ligand_type, res_name, res_role, dist), (dx, dy, dz)) in enumerate(zip(chosen, offsets, strict=True)):
+    for k, ((ligand_type, res_name, res_role, dist), (dx, dy, dz)) in enumerate(zip(chosen, offsets[:n_sites], strict=True)):
+        r_idx = 42 + k * 29 + rng.randint(1, 16)
         ax, ay, az = round(cx + dx, 2), round(cy + dy, 2), round(cz + dz, 2)
-        vx = round(rng.choice([-1, 1]) * rng.uniform(1.2, 4.5), 2)
-        vy = round(rng.choice([-1, 1]) * rng.uniform(1.2, 4.5), 2)
-        vz = round(rng.choice([-1, 1]) * rng.uniform(1.2, 4.5), 2)
-        norm = math.sqrt(vx * vx + vy * vy + vz * vz)
-        px = round(ax + dist * vx / norm, 2)
-        py = round(ay + dist * vy / norm, 2)
-        pz = round(az + dist * vz / norm, 2)
-        expected_points.append({"x": px, "y": py, "z": pz, "type": ligand_type})
-        r_idx = 45 + k * 33 + rng.randint(1, 18)
-        residues.append(
-            {
-                "residue": f"A:{res_name}{r_idx}",
-                "site_region": "orthosteric_core",
-                "pocket_role": res_role,
-                "conserved_ligand_contact": ligand_type,
-                "anchor_xyz": [ax, ay, az],
-                "direction_vec": [vx, vy, vz],
-                "ideal_contact_dist_A": dist,
-            }
-        )
+        if geo_mode == "vector_projection":
+            vx = round(rng.choice([-1, 1]) * rng.uniform(1.2, 4.5), 2)
+            vy = round(rng.choice([-1, 1]) * rng.uniform(1.2, 4.5), 2)
+            vz = round(rng.choice([-1, 1]) * rng.uniform(1.2, 4.5), 2)
+            norm = math.sqrt(vx * vx + vy * vy + vz * vz)
+            px = round(ax + dist * vx / norm, 2)
+            py = round(ay + dist * vy / norm, 2)
+            pz = round(az + dist * vz / norm, 2)
+            expected_points.append({"x": px, "y": py, "z": pz, "type": ligand_type})
+            residues.append(
+                {
+                    "residue": f"A:{res_name}{r_idx}",
+                    "site_region": target_region,
+                    "pocket_role": res_role,
+                    "conserved_ligand_contact": ligand_type,
+                    "anchor_xyz": [ax, ay, az],
+                    "direction_vec": [vx, vy, vz],
+                    "ideal_contact_dist_A": dist,
+                }
+            )
+        else:
+            # 3 non-collinear lining atoms with normalized weights (w_a + w_b + w_c = 1.0)
+            a_xyz = [ax, ay, az]
+            b_xyz = [round(ax + rng.uniform(-4.0, 4.0), 2), round(ay + rng.uniform(-4.0, 4.0), 2), round(az + rng.uniform(-4.0, 4.0), 2)]
+            c_xyz = [round(ax + rng.uniform(-4.0, 4.0), 2), round(ay + rng.uniform(-4.0, 4.0), 2), round(az + rng.uniform(-4.0, 4.0), 2)]
+            wa, wb_w, wc = rng.choice([(0.5, 0.3, 0.2), (0.4, 0.4, 0.2), (0.6, 0.25, 0.15), (0.45, 0.35, 0.2)])
+            px = round(wa * a_xyz[0] + wb_w * b_xyz[0] + wc * c_xyz[0], 2)
+            py = round(wa * a_xyz[1] + wb_w * b_xyz[1] + wc * c_xyz[1], 2)
+            pz = round(wa * a_xyz[2] + wb_w * b_xyz[2] + wc * c_xyz[2], 2)
+            expected_points.append({"x": px, "y": py, "z": pz, "type": ligand_type})
+            residues.append(
+                {
+                    "residue": f"A:{res_name}{r_idx}",
+                    "site_region": target_region,
+                    "pocket_role": res_role,
+                    "conserved_ligand_contact": ligand_type,
+                    "atom_a_xyz": a_xyz,
+                    "atom_b_xyz": b_xyz,
+                    "atom_c_xyz": c_xyz,
+                    "weights_abc": [wa, wb_w, wc],
+                }
+            )
 
-    # 36 distractors (total 40 rows > 25-row KB cap, forcing targeted query_knowledge_base filtering!)
-    distractor_regions = ["rim"] * 18 + ["solvent_exposed"] * 10 + ["allosteric_cryptic"] * 8
+    n_dist = 40 - n_sites
+    distractor_regions = ["rim"] * (n_dist // 2) + ["solvent_exposed"] * (n_dist // 4) + ["allosteric_cryptic"] * (n_dist - n_dist // 2 - n_dist // 4)
     aa_choices = ["ALA", "GLY", "SER", "VAL", "THR", "PRO", "ASN", "GLN", "MET", "ILE"]
     for d, reg in enumerate(distractor_regions):
         is_allo = reg == "allosteric_cryptic"
-        residues.append(
-            {
-                "residue": f"A:{rng.choice(aa_choices)}{200 + d * 7}",
-                "site_region": reg,
-                "pocket_role": "Acceptor" if is_allo else "NonConserved",
-                "conserved_ligand_contact": rng.choice(["Donor", "Acceptor", "Hydrophobic"]) if is_allo else "None",
-                "anchor_xyz": [round(cx + rng.uniform(-11, 11), 2), round(cy + rng.uniform(-11, 11), 2), round(cz + rng.uniform(-11, 11), 2)],
-                "direction_vec": [round(rng.uniform(-3.5, 3.5), 2), round(rng.uniform(-3.5, 3.5), 2), round(rng.uniform(-3.5, 3.5), 2)],
-                "ideal_contact_dist_A": round(rng.uniform(2.9, 3.8), 2) if is_allo else None,
-            }
-        )
+        base_rec: dict[str, Any] = {
+            "residue": f"A:{rng.choice(aa_choices)}{200 + d * 7}",
+            "site_region": reg,
+            "pocket_role": "Acceptor" if is_allo else "NonConserved",
+            "conserved_ligand_contact": rng.choice(["Donor", "Acceptor", "Hydrophobic"]) if is_allo else "None",
+        }
+        if geo_mode == "vector_projection":
+            base_rec.update(
+                {
+                    "anchor_xyz": [round(cx + rng.uniform(-11, 11), 2), round(cy + rng.uniform(-11, 11), 2), round(cz + rng.uniform(-11, 11), 2)],
+                    "direction_vec": [round(rng.uniform(-3.5, 3.5), 2), round(rng.uniform(-3.5, 3.5), 2), round(rng.uniform(-3.5, 3.5), 2)],
+                    "ideal_contact_dist_A": round(rng.uniform(2.9, 3.8), 2) if is_allo else None,
+                }
+            )
+        else:
+            base_rec.update(
+                {
+                    "atom_a_xyz": [round(cx + rng.uniform(-10, 10), 2), round(cy + rng.uniform(-10, 10), 2), round(cz + rng.uniform(-10, 10), 2)],
+                    "atom_b_xyz": [round(cx + rng.uniform(-10, 10), 2), round(cy + rng.uniform(-10, 10), 2), round(cz + rng.uniform(-10, 10), 2)],
+                    "atom_c_xyz": [round(cx + rng.uniform(-10, 10), 2), round(cy + rng.uniform(-10, 10), 2), round(cz + rng.uniform(-10, 10), 2)],
+                    "weights_abc": [0.5, 0.3, 0.2] if is_allo else None,
+                }
+            )
+        residues.append(base_rec)
     rng.shuffle(residues)
 
     wb = {"kb": {"pocket_residues": residues}}
+    if geo_mode == "vector_projection":
+        geo_text = (
+            "Each conserved anchor reports its 3D coordinate (`anchor_xyz`), an unnormalized direction vector pointing "
+            "into the cavity (`direction_vec`), and the target contact distance (`ideal_contact_dist_A`). Project each "
+            "anchor along its direction vector by the ideal contact distance in 3D space."
+        )
+    else:
+        geo_text = (
+            "Each conserved contact subpocket reports three flanking lining-atom coordinates (`atom_a_xyz`, "
+            "`atom_b_xyz`, `atom_c_xyz`) and their normalized barycentric weights (`weights_abc`). Compute the "
+            "weighted 3D centroid of those three atoms for each conserved site."
+        )
+
     prompt = (
         f"You are performing structure-based pharmacophore mapping for our {prog['modality']} {prog['target']} "
-        f"program targeting {prog['indication']} (crystal structure {tag}-{idx:04d}, active-site centroid "
-        f"({cx}, {cy}, {cz}) A). The `pocket_residues` table holds 40 annotated protein residues spanning the "
-        "orthosteric pocket, rim, solvent-exposed loops, and a cryptic allosteric cleft (note that unfiltered "
-        "queries are truncated at 25 rows, so filter specifically for `orthosteric_core`). Identify the 4 conserved "
-        "orthosteric ligand-contact anchors. Each anchor specifies its 3D coordinate (`anchor_xyz`), an unnormalized "
-        "direction vector pointing into the binding cavity (`direction_vec`), and the target contact distance "
-        "(`ideal_contact_dist_A`). Project each anchor along its direction vector by the ideal contact distance "
-        "to obtain the 4 optimal 3D ligand pharmacophore coordinates (evaluated within 0.75 A tolerance). "
-        "Output ONLY 4 plain CSV lines `x,y,z,type` with no header (valid types: Donor, Acceptor, Aromatic, "
-        "Hydrophobic, Cation, Anion)."
+        f"program targeting {prog['indication']} (structure {tag}-{idx:04d}, pocket centroid ({cx}, {cy}, {cz}) A). "
+        f"The `pocket_residues` table contains 40 residues across the cavity, rim, solvent-exposed loops, and cryptic "
+        f"allosteric sites (unfiltered queries truncate at 25 rows, so filter specifically for `{target_region}`). "
+        f"Locate the {n_sites} conserved ligand-contact sites in `{target_region}` (excluding rim, solvent-exposed, "
+        f"and allosteric distractors). {geo_text} Coordinates are evaluated within {tol} A tolerance. Output ONLY "
+        f"{n_sites} plain CSV lines `x,y,z,type` with no header (valid types: Donor, Acceptor, Aromatic, Hydrophobic, "
+        "Cation, Anion)."
     )
     return {
         "id": f"v3_pocket3d_{tag.lower()}_{idx:05d}",
@@ -191,19 +239,32 @@ def _build_pocket_pharmacophore_3d(
         "answer_type": "",
         "answer_format": "",
         "grading_mode": "interaction_points_3d",
-        "distance_tol": 0.75,
+        "distance_tol": tol,
         "workbench": json.dumps(wb),
-        "oracle_spec": {"pocket_center": [cx, cy, cz], "expected_points": expected_points},
+        "oracle_spec": {
+            "geo_mode": geo_mode,
+            "target_region": target_region,
+            "n_sites": n_sites,
+            "tol": tol,
+            "expected_points": expected_points,
+        },
     }
 
 
 def _build_protein_epistasis_design(
     rng: random.Random, pool: list[dict[str, Any]], idx: int, tag: str = "V3"
 ) -> dict[str, Any]:
-    """16 double-mutant biologics across 2 large KB tables (>25 rows each: 28 single_mutants + 45 epistasis_pairs)
-    plus thermal stability assay Tm_C (strict budget = 7 calls for 16 variants)."""
+    """16 double-mutant biologics across 2 large KB tables (28 single_mutants + 45 epistasis_pairs > 25-row cap).
+    Randomizes all 4 biophysical cutoffs, budget (7-8), AND ranking objective (strongest binding vs highest Tm_C)."""
     prog = _pick_program(rng)
     fmt_id, fmt_hint = _pick_format(rng)
+
+    bind_cut = round(rng.uniform(-2.10, -1.55), 2)
+    fold_cut = round(rng.uniform(0.05, 0.35), 2)
+    expr_cut = round(rng.uniform(0.70, 0.82), 2)
+    tm_cut = round(rng.uniform(59.0, 65.0), 1)
+    objective = rng.choice(["min_ddg_bind", "max_tm"])
+    budget = rng.choice([7, 8])
 
     positions = sorted(rng.sample(range(35, 310), 28))
     wt_aa = ["A", "L", "V", "F", "Y", "D", "K", "S", "T", "E", "N", "Q", "I", "R"]
@@ -212,8 +273,7 @@ def _build_protein_epistasis_design(
     all_singles: list[dict[str, Any]] = []
     for p in positions:
         w = rng.choice(wt_aa)
-        m_choices = [aa for aa in mut_aa if aa != w]
-        m = rng.choice(m_choices)
+        m = rng.choice([aa for aa in mut_aa if aa != w])
         all_singles.append(
             {
                 "mutation": f"{w}{p}{m}",
@@ -240,7 +300,6 @@ def _build_protein_epistasis_design(
     assays: dict[str, dict[str, Any]] = {}
     epistasis_pairs: list[dict[str, Any]] = []
     winner_id = ""
-    eval_bind: dict[str, float] = {}
 
     for i, ((ma, mb), role) in enumerate(zip(chosen_pairs, roles, strict=True)):
         vid = f"DM_{i + 1:02d}"
@@ -250,37 +309,41 @@ def _build_protein_epistasis_design(
         expr = round(sa["expression_rel"] * sb["expression_rel"], 3)
 
         if role == "fail_expr":
-            expr_factor = round(min(0.68 / max(expr, 0.01), 0.72), 2)
-            epi_bind = round(min(-2.8 - add_bind, -0.4), 2)
-            epi_fold = round(min(-0.5 - add_fold, -0.2), 2)
-            tm_c = 70.5
+            expr_factor = round(min((expr_cut - 0.10) / max(expr, 0.01), 0.70), 2)
+            epi_bind = round(min((bind_cut - 1.0) - add_bind, -0.4), 2)
+            epi_fold = round(min((fold_cut - 0.5) - add_fold, -0.2), 2)
+            tm_c = round(tm_cut + 7.5, 1)
         elif role == "fail_epi_bind":
-            epi_bind = round(max(0.45, -1.45 - add_bind), 2)
-            epi_fold = round(min(-0.3 - add_fold, 0.0), 2)
+            epi_bind = round(max(0.45, (bind_cut + 0.35) - add_bind), 2)
+            epi_fold = round(min((fold_cut - 0.3) - add_fold, 0.0), 2)
             expr_factor = 1.0
-            tm_c = 69.0
+            tm_c = round(tm_cut + 6.0, 1)
         elif role == "fail_epi_fold":
-            epi_bind = round(min(-2.7 - add_bind, -0.4), 2)
-            epi_fold = round(max(0.65, 0.75 - add_fold), 2)
+            epi_bind = round(min((bind_cut - 0.9) - add_bind, -0.4), 2)
+            epi_fold = round(max(0.65, (fold_cut + 0.55) - add_fold), 2)
             expr_factor = 1.0
-            tm_c = 71.0
+            tm_c = round(tm_cut + 8.0, 1)
         else:
-            expr_factor = 1.0 if expr >= 0.78 else round(0.85 / expr, 2)
-            epi_fold = round(min(0.0, -0.25 - add_fold), 2)
+            expr_factor = 1.0 if expr >= expr_cut + 0.04 else round((expr_cut + 0.09) / expr, 2)
+            epi_fold = round(min(0.0, (fold_cut - 0.35) - add_fold), 2)
             if role == "winner":
                 winner_id = vid
-                epi_bind = round(-2.65 - add_bind - rng.uniform(0.18, 0.45), 2)
-                tm_c = round(rng.uniform(64.5, 69.5), 1)
+                if objective == "min_ddg_bind":
+                    epi_bind = round((bind_cut - 0.95) - add_bind - rng.uniform(0.18, 0.45), 2)
+                    tm_c = round(tm_cut + rng.uniform(2.5, 6.5), 1)
+                else:
+                    epi_bind = round((bind_cut - 0.40) - add_bind - rng.uniform(0.05, 0.25), 2)
+                    tm_c = round(tm_cut + rng.uniform(8.5, 12.0), 1)
             elif role == "surv_weaker":
-                epi_bind = round(-2.10 - add_bind - rng.uniform(0.0, 0.18), 2)
-                tm_c = round(rng.uniform(65.0, 71.0), 1)
+                epi_bind = round((bind_cut - 0.30) - add_bind - rng.uniform(0.0, 0.15), 2)
+                tm_c = round(tm_cut + rng.uniform(2.0, 5.0), 1)
             elif role == "surv_cool":
-                epi_bind = round(-2.30 - add_bind - rng.uniform(0.0, 0.14), 2)
-                tm_c = round(rng.uniform(63.0, 67.0), 1)
+                epi_bind = round((bind_cut - 0.50) - add_bind - rng.uniform(0.0, 0.15), 2)
+                tm_c = round(tm_cut + rng.uniform(1.0, 4.0), 1)
             else:
-                epi_bind = round(-3.35 - add_bind - rng.uniform(0.1, 0.3), 2)
-                tm_c = round(rng.uniform(54.0, 60.2), 1)
-            eval_bind[vid] = round(add_bind + epi_bind, 3)
+                # Best binding/distractor, fails Tm_C < tm_cut!
+                epi_bind = round((bind_cut - 1.55) - add_bind - rng.uniform(0.1, 0.3), 2)
+                tm_c = round(tm_cut - rng.uniform(1.8, 7.0), 1)
 
         epistasis_pairs.append(
             {
@@ -294,7 +357,6 @@ def _build_protein_epistasis_design(
         molecules[vid] = {"mut_a": ma, "mut_b": mb}
         assays[vid] = {"Tm_C": tm_c}
 
-    # Add 29 background epistasis pairs among unused singles -> 45 total rows (> 25-row KB cap!)
     bg_pairs = [(bg_singles[i]["mutation"], bg_singles[j]["mutation"]) for i in range(len(bg_singles)) for j in range(i + 1, len(bg_singles))]
     for ma, mb in rng.sample(bg_pairs, 29):
         epistasis_pairs.append(
@@ -312,23 +374,26 @@ def _build_protein_epistasis_design(
     wb = {
         "molecules": molecules,
         "assays": assays,
-        "assay_budget": 7,
+        "assay_budget": budget,
         "kb": {"single_mutants": all_singles, "epistasis_pairs": epistasis_pairs},
     }
+    obj_text = (
+        "strongest target binding (most negative total binding ΔΔG)"
+        if objective == "min_ddg_bind"
+        else "highest thermal stability (largest `Tm_C`)"
+    )
     prompt = (
         f"You are engineering an affinity-matured protein binder against {prog['target']} for {prog['indication']} "
-        f"(construct panel {tag}-{idx:04d}). Sixteen double-mutant candidates (`DM_01` through `DM_16`) are listed "
-        "in the workbench, and you have differential scanning fluorimetry (`Tm_C`) budget for at most 7 variants. "
-        "Two larger historical characterization tables are available in the knowledge base: `single_mutants` (28 "
-        "variants) and `epistasis_pairs` (45 pairwise interaction entries); because unfiltered table queries return "
-        "at most 25 rows, query by specific mutation names as needed. For each double mutant (mut_a, mut_b), total "
-        "binding free-energy change equals the sum of the two single-mutant `ddg_bind_kcal` values plus the pair's "
-        "`ddg_bind_epistasis`; total folding stability change equals the sum of both `ddg_fold_kcal` values plus "
-        "`ddg_fold_epistasis`; and total relative expression equals the product of both `expression_rel` values "
-        "multiplied by `expression_factor`. Candidate acceptance requires total binding ΔΔG ≤ -1.80 kcal/mol, "
-        "total folding ΔΔG ≤ +0.20 kcal/mol, total relative expression ≥ 0.75, and thermal melting point `Tm_C` "
-        "≥ 62.0 C. Identify the qualifying double mutant with the strongest target binding (most negative total "
-        f"binding ΔΔG). {fmt_hint}"
+        f"(panel {tag}-{idx:04d}). Sixteen double-mutant candidates (`DM_01` through `DM_16`) are listed in the "
+        f"workbench, and you have differential scanning fluorimetry (`Tm_C`) budget for at most {budget} variants. "
+        "Historical biophysical tables in the knowledge base (`single_mutants` with 28 entries, `epistasis_pairs` "
+        "with 45 entries) exceed the 25-row unfiltered query limit, so query by specific mutation IDs as needed. "
+        "For each double mutant (mut_a, mut_b), total binding ΔΔG is the sum of both single-mutant `ddg_bind_kcal` "
+        "values plus `ddg_bind_epistasis`; total folding ΔΔG is the sum of both `ddg_fold_kcal` values plus "
+        "`ddg_fold_epistasis`; and total relative expression is the product of both `expression_rel` values times "
+        f"`expression_factor`. Acceptance requires total binding ΔΔG ≤ {bind_cut} kcal/mol, total folding ΔΔG ≤ "
+        f"+{fold_cut} kcal/mol, total relative expression ≥ {expr_cut}, and `Tm_C` ≥ {tm_cut} C. Return the "
+        f"qualifying double mutant with the {obj_text}. {fmt_hint}"
     )
     return {
         "id": f"v3_epistasis_{tag.lower()}_{idx:05d}",
@@ -340,15 +405,23 @@ def _build_protein_epistasis_design(
         "answer_format": fmt_id,
         "grading_mode": "litmus",
         "workbench": json.dumps(wb),
-        "oracle_spec": {"winner": winner_id, "passing_free_bind": eval_bind},
+        "oracle_spec": {
+            "winner": winner_id,
+            "bind_cut": bind_cut,
+            "fold_cut": fold_cut,
+            "expr_cut": expr_cut,
+            "tm_cut": tm_cut,
+            "objective": objective,
+            "budget": budget,
+        },
     }
 
 
 def _build_pharmacophore_sar_induction(
     rng: random.Random, pool: list[dict[str, Any]], idx: int, tag: str = "V3"
 ) -> dict[str, Any]:
-    """2D SAR/pharmacophore hypothesis induction over 100% REAL, UNMODIFIED ChEMBL RDKit descriptors!
-    Zero synthetic feature perturbation -> zero SMILES contradictions."""
+    """2D SAR/pharmacophore hypothesis induction over 100% REAL unmodified ChEMBL RDKit descriptors!
+    15 diverse medicinal-chemistry rules + randomized train/test counts (18-22 train, 14-18 test)."""
     prog = _pick_program(rng)
     feature_keys = (
         "mw", "logp", "tpsa", "hbd", "hba", "rot_bonds",
@@ -365,9 +438,17 @@ def _build_pharmacophore_sar_induction(
         ("has_heterocycle and hbd >= 1 and (mw <= 370 or tpsa <= 80)", lambda f: bool(f["has_heterocycle"]) and f["hbd"] >= 1 and (f["mw"] <= 370 or f["tpsa"] <= 80)),
         ("3 <= hba <= 7 and (mw / max(hba, 1)) <= 90 and not has_halogen", lambda f: 3 <= f["hba"] <= 7 and (f["mw"] / max(f["hba"], 1)) <= 90 and not bool(f["has_halogen"])),
         ("(has_halogen or has_sulfonamide) and 1 <= hbd <= 3 and mw <= 450", lambda f: (bool(f["has_halogen"]) or bool(f["has_sulfonamide"])) and 1 <= f["hbd"] <= 3 and f["mw"] <= 450),
+        ("has_amide and not has_halogen and rot_bonds <= 7 and logp <= 3.5", lambda f: bool(f["has_amide"]) and not bool(f["has_halogen"]) and f["rot_bonds"] <= 7 and f["logp"] <= 3.5),
+        ("aromatic_rings >= 3 and tpsa <= 95 and hbd <= 2", lambda f: f["aromatic_rings"] >= 3 and f["tpsa"] <= 95 and f["hbd"] <= 2),
+        ("(hba - hbd) >= 3 and mw <= 440 and has_heterocycle", lambda f: (f["hba"] - f["hbd"]) >= 3 and f["mw"] <= 440 and bool(f["has_heterocycle"])),
+        ("tpsa >= 60 and logp <= 3.2 and aromatic_rings >= 2 and not has_sulfonamide", lambda f: f["tpsa"] >= 60 and f["logp"] <= 3.2 and f["aromatic_rings"] >= 2 and not bool(f["has_sulfonamide"])),
+        ("has_halogen and rot_bonds <= 6 and (tpsa / mw) <= 0.25 and hba >= 3", lambda f: bool(f["has_halogen"]) and f["rot_bonds"] <= 6 and (f["tpsa"] / max(f["mw"], 1.0)) <= 0.25 and f["hba"] >= 3),
     ]
 
-    # Pick a rule that has enough genuine real positives (>= 18) and negatives (>= 18) in the pool.
+    n_train_half = rng.choice([9, 10, 11])
+    n_test_half = rng.choice([7, 8, 9])
+    need = n_train_half + n_test_half
+
     shuffled_rules = list(rule_specs)
     rng.shuffle(shuffled_rules)
     chosen_rule = None
@@ -376,12 +457,11 @@ def _build_pharmacophore_sar_induction(
     for rule_desc, rule_fn in shuffled_rules:
         pos = [m for m in pool if bool(rule_fn(m))]
         neg = [m for m in pool if not bool(rule_fn(m))]
-        if len(pos) >= 18 and len(neg) >= 18:
+        if len(pos) >= need and len(neg) >= need:
             chosen_rule = (rule_desc, rule_fn)
             pos_pool, neg_pool = pos, neg
             break
 
-    # Fallback only for tiny built-in 24-mol seed corpus in offline unit tests (never triggered on ChEMBL!)
     if chosen_rule is None:
         for rule_desc, rule_fn in shuffled_rules:
             pos = [m for m in pool if bool(rule_fn(m))]
@@ -394,26 +474,19 @@ def _build_pharmacophore_sar_induction(
     rule_desc, _ = chosen_rule
 
     def _pick_n(items: list[dict[str, Any]], n: int) -> list[dict[str, Any]]:
-        if len(items) >= n:
-            return rng.sample(items, n)
-        return [rng.choice(items) for _ in range(n)]
+        return rng.sample(items, n) if len(items) >= n else [rng.choice(items) for _ in range(n)]
 
-    picked_pos = _pick_n(pos_pool, 18)
-    picked_neg = _pick_n(neg_pool, 18)
+    picked_pos = _pick_n(pos_pool, need)
+    picked_neg = _pick_n(neg_pool, need)
 
     def _rec(tag_id: str, m: dict[str, Any], active: bool) -> dict[str, Any]:
-        return {
-            "id": tag_id,
-            "smiles": m["smiles"],
-            "active": active,
-            "features": {k: m[k] for k in feature_keys},
-        }
+        return {"id": tag_id, "smiles": m["smiles"], "active": active, "features": {k: m[k] for k in feature_keys}}
 
-    train_mols = [_rec(f"TR_A{i}", m, True) for i, m in enumerate(picked_pos[:10])] + [
-        _rec(f"TR_I{i}", m, False) for i, m in enumerate(picked_neg[:10])
+    train_mols = [_rec(f"TR_A{i}", m, True) for i, m in enumerate(picked_pos[:n_train_half])] + [
+        _rec(f"TR_I{i}", m, False) for i, m in enumerate(picked_neg[:n_train_half])
     ]
-    test_mols = [_rec(f"TE_A{i}", m, True) for i, m in enumerate(picked_pos[10:18])] + [
-        _rec(f"TE_I{i}", m, False) for i, m in enumerate(picked_neg[10:18])
+    test_mols = [_rec(f"TE_A{i}", m, True) for i, m in enumerate(picked_pos[n_train_half:need])] + [
+        _rec(f"TE_I{i}", m, False) for i, m in enumerate(picked_neg[n_train_half:need])
     ]
     rng.shuffle(train_mols)
     rng.shuffle(test_mols)
@@ -424,15 +497,14 @@ def _build_pharmacophore_sar_induction(
     }
     prompt = (
         f"Our primary biochemical screen for the {prog['modality']} {prog['target']} program ({prog['indication']}, "
-        f"batch {tag}-{idx:04d}) has returned 20 labeled active and inactive screening compounds in the "
-        "`train_summary` table, each with its SMILES and exact RDKit 2D physicochemical and functional-group "
-        "descriptors (`mw`, `logp`, `tpsa`, `hbd`, `hba`, `rot_bonds`, `aromatic_rings`, `has_heterocycle`, "
-        "`has_halogen`, `has_amide`, `has_sulfonamide`). Induce a clean, generalizable 2D pharmacophore rule "
-        "explaining activity (rules may combine functional-group alternatives, exclusions, or physicochemical "
-        "ratios such as `tpsa / mw`, `logp - 0.5 * hbd`, or `hbd + hba`). Test candidate Python predicates "
-        "`def is_active(mol): ...` against the 20 training compounds using `eval_predicate` without memorizing "
-        "individual rows, then output your final generalizable `def is_active(mol):` function inside a "
-        "```python ... ``` code block (evaluated by F1 on 16 unseen compounds from the next synthesis wave)."
+        f"batch {tag}-{idx:04d}) returned {len(train_mols)} labeled screening compounds in the `train_summary` table, "
+        "each with its SMILES and exact RDKit 2D descriptors (`mw`, `logp`, `tpsa`, `hbd`, `hba`, `rot_bonds`, "
+        "`aromatic_rings`, `has_heterocycle`, `has_halogen`, `has_amide`, `has_sulfonamide`). Induce a clean, "
+        "generalizable 2D pharmacophore rule explaining activity (rules may involve functional-group alternatives, "
+        "exclusions, or derived ratios/differences). Validate candidate Python functions `def is_active(mol): ...` "
+        f"on the {len(train_mols)} training compounds via `eval_predicate` without memorizing individual rows, then "
+        f"output your final `def is_active(mol):` inside a ```python ... ``` block (scored by F1 on {len(test_mols)} "
+        "unseen compounds from the next synthesis wave)."
     )
     return {
         "id": f"v3_sar2d_{tag.lower()}_{idx:05d}",
@@ -451,102 +523,106 @@ def _build_pharmacophore_sar_induction(
 def _build_lead_optimization_blind(
     rng: random.Random, pool: list[dict[str, Any]], idx: int, tag: str = "V3"
 ) -> dict[str, Any]:
-    """Restores v1 SMDD Type 4's 84.7% Goldilocks mechanic with 100% REAL unmodified ChEMBL molecules:
-    8 drug-like analogs x 5 experimental assays (40 cells), binding budget = 19 calls, NO free structural
-    elimination and NO hinted triage order! Randomizes which assay eliminates the most analogs."""
+    """Blind multi-objective lead optimization over 100% REAL unmodified ChEMBL molecules.
+    Randomizes primary liability (cyp3a4 / herg / cl_int), analog count (8 or 9), cutoffs, and kill order!"""
     prog = _pick_program(rng)
     fmt_id, fmt_hint = _pick_format(rng)
 
-    # Pick 9 genuinely drug-like real ChEMBL molecules (1 ref + 8 analogs) with unmodified RDKit descriptors!
-    drug_like = [m for m in pool if float(m["mw"]) < 560.0 and float(m["tpsa"]) < 130.0 and not bool(m.get("has_structural_alert"))]
-    if len(drug_like) < 9:
-        drug_like = list(pool)
-    cands = rng.sample(drug_like, 9) if len(drug_like) >= 9 else [rng.choice(drug_like) for _ in range(9)]
+    n_analogs = rng.choice([8, 9])
+    primary_liab = rng.choice(["cyp3a4", "herg", "cl_int"])
+    budget = 19 if n_analogs == 8 else 21
 
-    base_cyp = round(rng.uniform(0.64, 0.80), 2)
-    base_aff = round(rng.uniform(-1.15, -0.65), 2)
-    base_herg = round(rng.uniform(0.24, 0.44), 2)
+    drug_like = [m for m in pool if float(m["mw"]) < 560.0 and float(m["tpsa"]) < 130.0 and not bool(m.get("has_structural_alert"))]
+    if len(drug_like) < n_analogs + 1:
+        drug_like = list(pool)
+    cands = rng.sample(drug_like, n_analogs + 1) if len(drug_like) >= n_analogs + 1 else [rng.choice(drug_like) for _ in range(n_analogs + 1)]
+
+    base_cyp = round(rng.uniform(0.62, 0.80) if primary_liab == "cyp3a4" else rng.uniform(0.22, 0.38), 2)
+    base_herg = round(rng.uniform(0.62, 0.80) if primary_liab == "herg" else rng.uniform(0.22, 0.40), 2)
+    base_cl = round(rng.uniform(42.0, 60.0) if primary_liab == "cl_int" else rng.uniform(14.0, 24.0), 1)
+    base_aff = round(rng.uniform(-1.20, -0.65), 2)
+
+    liab_drop = round(rng.uniform(0.10, 0.16), 2) if primary_liab in ("cyp3a4", "herg") else round(rng.uniform(14.0, 20.0), 1)
+    aff_tol = round(rng.uniform(0.25, 0.35), 2)
+    sec_tol = round(rng.uniform(0.08, 0.12), 2)
+    shape_cut = round(rng.uniform(0.68, 0.74), 2)
+    bp_cut = round(rng.uniform(0.68, 0.74), 2)
+
+    # Panel has 5 assays: primary_liab + secondary_liab + binding_affinity + shape_tanimoto + binding_prob
+    sec_liab = "herg" if primary_liab != "herg" else "cyp3a4"
+    assay_keys = [primary_liab, sec_liab, "binding_affinity", "shape_tanimoto", "binding_prob"]
+    base_map = {
+        "cyp3a4": base_cyp,
+        "herg": base_herg,
+        "cl_int": base_cl,
+        "binding_affinity": base_aff,
+        "shape_tanimoto": 1.0,
+        "binding_prob": 0.88,
+    }
 
     molecules: dict[str, Any] = {
-        "REF_LEAD": {
-            "smiles": cands[0]["smiles"],
-            "mw": cands[0]["mw"],
-            "logp": cands[0]["logp"],
-            "tpsa": cands[0]["tpsa"],
-            "hbd": cands[0]["hbd"],
-            "hba": cands[0]["hba"],
-            "rot_bonds": cands[0]["rot_bonds"],
-        }
+        "REF_LEAD": {k: cands[0][k] for k in ("smiles", "mw", "logp", "tpsa", "hbd", "hba", "rot_bonds")}
     }
-    assays: dict[str, dict[str, Any]] = {
-        "REF_LEAD": {
-            "cyp3a4": base_cyp,
-            "binding_affinity": base_aff,
-            "herg": base_herg,
-            "shape_tanimoto": 1.0,
-            "binding_prob": 0.88,
-        }
-    }
+    assays: dict[str, dict[str, Any]] = {"REF_LEAD": {k: base_map[k] for k in assay_keys}}
 
-    # Randomize which assay eliminates 4 analogs vs 1 vs 1 vs 1 across rows so the model cannot memorize a fixed order!
-    # Optimal funnel cost: 8 (top killer) + 4 + 3 + 2 + 1 = 18 calls <= budget 19 (vs 40 total cells!).
-    assay_keys = ["cyp3a4", "binding_affinity", "herg", "shape_tanimoto", "binding_prob"]
     kill_order = list(assay_keys)
     rng.shuffle(kill_order)
-    # Roles: 4 fail kill_order[0], 1 fails kill_order[1], 1 fails kill_order[2], 1 fails kill_order[3], 1 winner!
-    roles = ["winner"] + [f"fail_{kill_order[0]}"] * 4 + [f"fail_{kill_order[1]}", f"fail_{kill_order[2]}", f"fail_{kill_order[3]}"]
+    # 8 analogs: 4+1+1+1+1=8 -> funnel 8+4+3+2+1=18 <= 19; 9 analogs: 5+1+1+1+1=9 -> funnel 9+4+3+2+1=19 <= 21!
+    n_top_kill = n_analogs - 4
+    roles = ["winner"] + [f"fail_{kill_order[0]}"] * n_top_kill + [f"fail_{kill_order[1]}", f"fail_{kill_order[2]}", f"fail_{kill_order[3]}"]
     rng.shuffle(roles)
 
     winner_id = ""
     for i, (m, role) in enumerate(zip(cands[1:], roles, strict=True)):
         mid = f"OPT_{i + 1:02d}"
-        molecules[mid] = {
-            "smiles": m["smiles"],
-            "mw": m["mw"],
-            "logp": m["logp"],
-            "tpsa": m["tpsa"],
-            "hbd": m["hbd"],
-            "hba": m["hba"],
-            "rot_bonds": m["rot_bonds"],
-        }
-        # Start with passing values on all 5 assays
-        rec = {
-            "cyp3a4": round(base_cyp - rng.uniform(0.15, 0.28), 2),
-            "binding_affinity": round(base_aff + rng.uniform(-0.15, 0.14), 2),
-            "herg": round(base_herg + rng.uniform(-0.06, 0.05), 2),
-            "shape_tanimoto": round(rng.uniform(0.74, 0.89), 2),
-            "binding_prob": round(rng.uniform(0.76, 0.92), 2),
-        }
+        molecules[mid] = {k: m[k] for k in ("smiles", "mw", "logp", "tpsa", "hbd", "hba", "rot_bonds")}
+        rec: dict[str, float] = {}
+        for k in assay_keys:
+            if k == primary_liab:
+                rec[k] = round(base_map[k] - liab_drop - (rng.uniform(0.05, 0.14) if k != "cl_int" else rng.uniform(5.0, 12.0)), 2 if k != "cl_int" else 1)
+            elif k == sec_liab:
+                rec[k] = round(base_map[k] + rng.uniform(-0.05, sec_tol - 0.03), 2)
+            elif k == "binding_affinity":
+                rec[k] = round(base_aff + rng.uniform(-0.14, aff_tol - 0.10), 2)
+            elif k == "shape_tanimoto":
+                rec[k] = round(rng.uniform(shape_cut + 0.04, 0.90), 2)
+            elif k == "binding_prob":
+                rec[k] = round(rng.uniform(bp_cut + 0.04, 0.93), 2)
+
         if role == "winner":
             winner_id = mid
-        elif role == "fail_cyp3a4":
-            rec["cyp3a4"] = round(base_cyp - rng.uniform(0.01, 0.06), 2)
-        elif role == "fail_binding_affinity":
-            rec["binding_affinity"] = round(base_aff + rng.uniform(0.45, 0.78), 2)
-        elif role == "fail_herg":
-            rec["herg"] = round(base_herg + rng.uniform(0.18, 0.34), 2)
-        elif role == "fail_shape_tanimoto":
-            rec["shape_tanimoto"] = round(rng.uniform(0.45, 0.63), 2)
-        elif role == "fail_binding_prob":
-            rec["binding_prob"] = round(rng.uniform(0.38, 0.62), 2)
+        else:
+            fail_k = role.removeprefix("fail_")
+            if fail_k == primary_liab:
+                rec[fail_k] = round(base_map[fail_k] - (rng.uniform(0.01, liab_drop - 0.04) if fail_k != "cl_int" else rng.uniform(1.0, liab_drop - 5.0)), 2 if fail_k != "cl_int" else 1)
+            elif fail_k == sec_liab:
+                rec[fail_k] = round(base_map[fail_k] + sec_tol + rng.uniform(0.08, 0.22), 2)
+            elif fail_k == "binding_affinity":
+                rec[fail_k] = round(base_aff + aff_tol + rng.uniform(0.15, 0.45), 2)
+            elif fail_k == "shape_tanimoto":
+                rec[fail_k] = round(rng.uniform(0.42, shape_cut - 0.06), 2)
+            elif fail_k == "binding_prob":
+                rec[fail_k] = round(rng.uniform(0.35, bp_cut - 0.06), 2)
         assays[mid] = rec
 
-    wb = {"molecules": molecules, "assays": assays, "assay_budget": 19}
+    liab_label = {"cyp3a4": "CYP3A4 inhibition (`cyp3a4`)", "herg": "hERG liability (`herg`)", "cl_int": "hepatic intrinsic clearance (`cl_int`)"}[primary_liab]
+    sec_label = {"cyp3a4": "`cyp3a4`", "herg": "`herg`"}[sec_liab]
+    wb = {"molecules": molecules, "assays": assays, "assay_budget": budget}
     prompt = (
         f"You are leading multi-objective lead optimization for our {prog['modality']} {prog['target']} series "
-        f"({prog['indication']}, cycle {tag}-{idx:04d}). Our reference lead (`REF_LEAD`) exhibits `binding_affinity` "
-        f"= {base_aff} kcal/mol and `herg` = {base_herg}, but suffers from excessive CYP3A4 inhibition (`cyp3a4` = "
-        f"{base_cyp}). Eight newly synthesized analogs (`OPT_01` through `OPT_08`) already satisfy our oral "
-        "physicochemical drug-likeness envelope, and the project has experimental capacity for at most 19 assay "
-        "measurements across the 5-assay panel (`cyp3a4`, `binding_affinity`, `herg`, `shape_tanimoto`, "
-        "`binding_prob` — 40 measurements total). Identify the single qualifying analog that:\n"
-        "  - reduces `cyp3a4` by at least 0.10 below `REF_LEAD`,\n"
-        "  - retains `binding_affinity` within +0.30 kcal/mol of `REF_LEAD` (more negative is stronger),\n"
-        "  - keeps `herg` within +0.10 of `REF_LEAD`,\n"
-        "  - maintains 3D `shape_tanimoto` ≥ 0.70, and\n"
-        "  - achieves `binding_prob` > 0.70.\n"
-        "Because 19 measurements cannot cover all 40 analog-assay pairs, allocate your assay budget adaptively to "
-        f"eliminate non-qualifying analogs early. Return the single qualifying analog ID. {fmt_hint}"
+        f"({prog['indication']}, cycle {tag}-{idx:04d}). Our reference lead (`REF_LEAD`) has `binding_affinity` = "
+        f"{base_aff} kcal/mol and {sec_label} = {base_map[sec_liab]}, but unacceptable {liab_label} = "
+        f"{base_map[primary_liab]}. {n_analogs} synthesized analogs (`OPT_01` through `OPT_{n_analogs:02d}`) all "
+        f"meet our physicochemical drug-likeness envelope, and we have experimental budget for at most {budget} "
+        f"measurements across the 5-assay panel ({', '.join(f'`{k}`' for k in assay_keys)} — {n_analogs * 5} cells "
+        "total). Identify the single qualifying analog that:\n"
+        f"  - reduces `{primary_liab}` by at least {liab_drop} below `REF_LEAD`,\n"
+        f"  - keeps {sec_label} within +{sec_tol} of `REF_LEAD`,\n"
+        f"  - retains `binding_affinity` within +{aff_tol} kcal/mol of `REF_LEAD` (more negative is stronger),\n"
+        f"  - maintains 3D `shape_tanimoto` ≥ {shape_cut}, and\n"
+        f"  - achieves `binding_prob` > {bp_cut}.\n"
+        f"Allocate your {budget}-measurement budget adaptively to prune non-qualifying analogs early. "
+        f"Return the single qualifying analog ID. {fmt_hint}"
     )
     return {
         "id": f"v3_leadopt_{tag.lower()}_{idx:05d}",
@@ -558,48 +634,61 @@ def _build_lead_optimization_blind(
         "answer_format": fmt_id,
         "grading_mode": "litmus",
         "workbench": json.dumps(wb),
-        "oracle_spec": {"winner": winner_id, "kill_order": kill_order, "baseline": assays["REF_LEAD"]},
+        "oracle_spec": {
+            "winner": winner_id,
+            "primary_liab": primary_liab,
+            "sec_liab": sec_liab,
+            "liab_drop": liab_drop,
+            "aff_tol": aff_tol,
+            "sec_tol": sec_tol,
+            "shape_cut": shape_cut,
+            "bp_cut": bp_cut,
+            "kill_order": kill_order,
+            "baseline": assays["REF_LEAD"],
+        },
     }
 
 
 def _build_smiles_admet_efficiency(
     rng: random.Random, pool: list[dict[str, Any]], idx: int, tag: str = "V3"
 ) -> dict[str, Any]:
-    """SMILES-native chemistry + binding assay budget + domain definitions (NO spoon-fed LE/LLE formulas!).
-    inspect_molecule exposes ONLY {'smiles', 'heavy_atoms'} (100% real unmodified ChEMBL molecules) — NO boolean
-    functional-group cheat-sheet! Model must read SMILES to prune 9 of 14 compounds before spending 10 assay calls."""
+    """SMILES-native chemistry + binding 10-call assay budget + domain definitions (NO spoon-fed LE/LLE formulas!).
+    7 unambiguous RDKit-verified SMILES screens + randomized LE/LLE/cl_int cutoffs + 3 ranking objectives."""
     prog = _pick_program(rng)
     fmt_id, fmt_hint = _pick_format(rng)
 
-    # Three crisp, unambiguous SMILES functional-group screens (100% RDKit-verified on real ChEMBL SMILES!)
+    le_cut = round(rng.uniform(0.28, 0.32), 2)
+    lle_cut = round(rng.uniform(3.90, 4.35), 2)
+    cl_cut = round(rng.uniform(22.0, 28.0), 1)
+    rank_obj = rng.choice(["lle_minus_cl", "max_le", "max_lle"])
+    cl_weight = rng.choice([0.04, 0.05, 0.06])
+
     screens = [
-        (
-            "non_halogenated_amide",
-            "contain an amide linkage and contain NO halogen atoms (F, Cl, Br, or I)",
-            lambda m: bool(m["has_amide"]) and not bool(m["has_halogen"]),
-        ),
-        (
-            "halogenated_non_sulfonamide",
-            "contain at least one halogen atom (F, Cl, Br, or I) and contain NO sulfonamide group",
-            lambda m: bool(m["has_halogen"]) and not bool(m["has_sulfonamide"]),
-        ),
-        (
-            "non_acid_amide_or_sulfonamide",
-            "contain either a sulfonamide or an amide group and contain NO carboxylic acid",
-            lambda m: (bool(m["has_sulfonamide"]) or bool(m["has_amide"])) and not bool(m["has_carboxylic_acid"]),
-        ),
+        ("non_halogenated_amide", "contain an amide linkage and contain NO halogen atoms (F, Cl, Br, or I)", lambda m: bool(m["has_amide"]) and not bool(m["has_halogen"])),
+        ("halogenated_non_sulfonamide", "contain at least one halogen atom (F, Cl, Br, or I) and contain NO sulfonamide group", lambda m: bool(m["has_halogen"]) and not bool(m["has_sulfonamide"])),
+        ("non_acid_amide_or_sulfonamide", "contain either a sulfonamide or an amide group and contain NO carboxylic acid", lambda m: (bool(m["has_sulfonamide"]) or bool(m["has_amide"])) and not bool(m["has_carboxylic_acid"])),
+        ("halogenated_amide", "contain both an amide linkage and at least one halogen atom (F, Cl, Br, or I)", lambda m: bool(m["has_amide"]) and bool(m["has_halogen"])),
+        ("nitrile_non_halogen", "contain a nitrile group (-C#N) and contain NO halogen atoms (F, Cl, Br, or I)", lambda m: _has_nitrile(m["smiles"]) and not bool(m["has_halogen"])),
+        ("halogen_diaromatic_non_acid", "contain at least one halogen atom (F, Cl, Br, or I), at least two aromatic rings, and NO carboxylic acid", lambda m: bool(m["has_halogen"]) and int(m["aromatic_rings"]) >= 2 and not bool(m["has_carboxylic_acid"])),
+        ("heterocycle_non_halogen_non_sulfonamide", "contain at least one heterocyclic ring and contain NEITHER halogen atoms NOR a sulfonamide group", lambda m: bool(m["has_heterocycle"]) and not bool(m["has_halogen"]) and not bool(m["has_sulfonamide"])),
     ]
     clean_pool = [m for m in pool if _is_unambiguous_fg(m["smiles"])]
     if len(clean_pool) < 14:
         clean_pool = list(pool)
 
-    # Pick a screen with enough true positives (>=5) and true negatives (>=9) in clean_pool
     rng.shuffle(screens)
     screen_name, screen_text, screen_fn = screens[0]
     for s_name, s_text, s_fn in screens:
-        if sum(1 for m in clean_pool if s_fn(m)) >= 5 and sum(1 for m in clean_pool if not s_fn(m)) >= 9:
+        n_pos = sum(1 for m in clean_pool if s_fn(m) and 14 <= int(m["heavy_atoms"]) <= 34)
+        n_neg = sum(1 for m in clean_pool if not s_fn(m) and int(m["heavy_atoms"]) >= 10)
+        if n_pos >= 5 and n_neg >= 9:
             screen_name, screen_text, screen_fn = s_name, s_text, s_fn
             break
+    else:
+        for s_name, s_text, s_fn in screens:
+            if sum(1 for m in clean_pool if s_fn(m)) >= 5 and sum(1 for m in clean_pool if not s_fn(m)) >= 9:
+                screen_name, screen_text, screen_fn = s_name, s_text, s_fn
+                break
 
     pos_pool = [m for m in clean_pool if screen_fn(m) and 14 <= int(m["heavy_atoms"]) <= 34]
     if len(pos_pool) < 5:
@@ -624,50 +713,64 @@ def _build_smiles_admet_efficiency(
     for i, (m, role) in enumerate(entries):
         mid = f"CMPD_{i + 1:02d}"
         heavy = int(m["heavy_atoms"])
-        # Expose ONLY raw SMILES + heavy_atoms (exact RDKit value) — NO pre-computed functional-group booleans!
         molecules[mid] = {"smiles": m["smiles"], "heavy_atoms": heavy}
 
         if role == "fail_smiles":
-            # Tempting assay numbers so skipping SMILES inspection picks a wrong compound!
-            pic = round(max(8.5, 0.39 * heavy / 1.37), 2)
-            assays[mid] = {"pIC50": pic, "logD": round(pic - 5.9, 2), "cl_int": 6.0}
+            pic = round(max(8.5, (le_cut + 0.11) * heavy / 1.37), 2)
+            assays[mid] = {"pIC50": pic, "logD": round(pic - (lle_cut + 1.8), 2), "cl_int": 6.0}
         elif role.startswith("fail_le"):
-            # Guaranteed LE = 1.37 * pIC50 / heavy < 0.28 for any heavy_atoms count
-            pic = round(0.265 * heavy / 1.37, 2)
-            assays[mid] = {"pIC50": pic, "logD": round(pic - 4.8, 2), "cl_int": 10.0}
+            pic = round((le_cut - 0.035) * heavy / 1.37, 2)
+            assays[mid] = {"pIC50": pic, "logD": round(pic - (lle_cut + 0.6), 2), "cl_int": 10.0}
         elif role == "fail_lle":
-            # Passes LE >= 0.32, fails LLE = pIC50 - logD < 4.20
-            pic = round(max(7.2, 0.34 * heavy / 1.37), 2)
-            logd = round(pic - rng.uniform(3.2, 3.85), 2)
+            pic = round(max(7.2, (le_cut + 0.04) * heavy / 1.37), 2)
+            logd = round(pic - (lle_cut - rng.uniform(0.35, 0.85)), 2)
             assays[mid] = {"pIC50": pic, "logD": logd, "cl_int": 9.0}
         elif role == "runner":
-            pic = round(max(7.4, 0.34 * heavy / 1.37), 2)
-            logd = round(pic - rng.uniform(4.40, 4.75), 2)
-            cl = round(rng.uniform(16.0, 23.0), 1)
+            if rank_obj == "max_le":
+                pic = round((le_cut + 0.03) * heavy / 1.37, 2)
+                logd = round(pic - (lle_cut + rng.uniform(0.25, 0.55)), 2)
+                cl = round(rng.uniform(10.0, cl_cut - 4.0), 1)
+            else:
+                pic = round(max(7.4, (le_cut + 0.04) * heavy / 1.37), 2)
+                logd = round(pic - (lle_cut + rng.uniform(0.20, 0.50)), 2)
+                cl = round(rng.uniform(cl_cut - 8.0, cl_cut - 2.0), 1)
             assays[mid] = {"pIC50": pic, "logD": logd, "cl_int": cl}
-            surv_scores[mid] = (pic - logd) - 0.05 * cl
+            le_v = 1.37 * pic / heavy
+            lle_v = pic - logd
+            surv_scores[mid] = le_v if rank_obj == "max_le" else (lle_v if rank_obj == "max_lle" else lle_v - cl_weight * cl)
         else:
             winner_id = mid
-            pic = round(max(7.9, 0.37 * heavy / 1.37), 2)
-            logd = round(pic - rng.uniform(5.25, 5.75), 2)
-            cl = round(rng.uniform(6.0, 11.5), 1)
+            if rank_obj == "max_le":
+                pic = round((le_cut + 0.11) * heavy / 1.37, 2)
+                logd = round(pic - (lle_cut + rng.uniform(0.30, 0.70)), 2)
+                cl = round(rng.uniform(8.0, cl_cut - 5.0), 1)
+            else:
+                pic = round(max(7.9, (le_cut + 0.08) * heavy / 1.37), 2)
+                logd = round(pic - (lle_cut + rng.uniform(1.05, 1.55)), 2)
+                cl = round(rng.uniform(5.0, min(11.0, cl_cut - 10.0)), 1)
             assays[mid] = {"pIC50": pic, "logD": logd, "cl_int": cl}
-            surv_scores[mid] = (pic - logd) - 0.05 * cl
+            le_v = 1.37 * pic / heavy
+            lle_v = pic - logd
+            surv_scores[mid] = le_v if rank_obj == "max_le" else (lle_v if rank_obj == "max_lle" else lle_v - cl_weight * cl)
 
-    # 5 SMILES survivors -> pIC50 (5 calls, 3 pass LE>=0.30) -> logD (3 calls, 2 pass LLE>=4.20) -> cl_int (2 calls) = 10 == budget!
+    if rank_obj == "max_le":
+        obj_phrase = "highest Ligand Efficiency (LE)"
+    elif rank_obj == "max_lle":
+        obj_phrase = "highest Lipophilic Ligand Efficiency (LLE)"
+    else:
+        obj_phrase = f"highest clearance-adjusted lipophilic efficiency (LLE - {cl_weight} * cl_int)"
+
     wb = {"molecules": molecules, "assays": assays, "assay_budget": 10}
     prompt = (
         f"You are triaging 14 candidate compounds (`CMPD_01` through `CMPD_14`) for our {prog['modality']} "
         f"{prog['target']} hit-to-lead program ({prog['indication']}, lot {tag}-{idx:04d}). The workbench provides "
         "each candidate's SMILES structure and heavy-atom count via `inspect_molecule`, and you have experimental "
         "budget for at most 10 assay measurements across `pIC50`, `logD`, and human microsomal intrinsic clearance "
-        "`cl_int` (42 cells total). Because of our synthetic tractability and reactive-metabolite policy, ONLY "
-        f"compounds whose chemical structure satisfies this SMILES criterion are eligible: they must {screen_text}. "
-        "Inspect the SMILES structures directly to eliminate ineligible compounds before spending your 10-call assay "
-        "budget. Among structurally eligible candidates, required potency and ADME thresholds are standard medicinal-"
-        "chemistry Ligand Efficiency (LE) ≥ 0.30 kcal/mol per heavy atom, Lipophilic Ligand Efficiency (LLE) ≥ 4.20, "
-        "and `cl_int` ≤ 25.0 mL/min/kg. Return the qualifying compound ID maximizing clearance-adjusted lipophilic "
-        f"efficiency (LLE - 0.05 * cl_int). {fmt_hint}"
+        "`cl_int` (42 cells total). Under our medicinal-chemistry filter policy, ONLY compounds whose SMILES "
+        f"structures satisfy this requirement are eligible: they must {screen_text}. Inspect the SMILES directly "
+        "to prune ineligible structures before spending your 10 assay calls. Qualifying candidates must meet standard "
+        f"Ligand Efficiency (LE) ≥ {le_cut} kcal/mol per heavy atom, Lipophilic Ligand Efficiency (LLE) ≥ {lle_cut}, "
+        f"and `cl_int` ≤ {cl_cut} mL/min/kg. Return the qualifying compound ID achieving the {obj_phrase}. {fmt_hint}"
     )
     return {
         "id": f"v3_smiles_admet_{tag.lower()}_{idx:05d}",
@@ -682,6 +785,11 @@ def _build_smiles_admet_efficiency(
         "oracle_spec": {
             "winner": winner_id,
             "screen": screen_name,
+            "le_cut": le_cut,
+            "lle_cut": lle_cut,
+            "cl_cut": cl_cut,
+            "rank_obj": rank_obj,
+            "cl_weight": cl_weight,
             "survivor_scores": {k: round(v, 4) for k, v in surv_scores.items()},
         },
     }
@@ -713,7 +821,7 @@ def generate_v3_tasks(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Generate Authentic Hard v3 5-family drug-discovery oracle tasks.")
+    parser = argparse.ArgumentParser(description="Generate randomized Authentic Hard v3 5-family drug-discovery tasks.")
     parser.add_argument("--molecules", type=Path, required=True, help="Local ChEMBL SMILES JSONL/CSV.")
     parser.add_argument("--exclude-litmus", type=Path, default=None, help="Litmus val SMILES JSONL to exclude.")
     parser.add_argument("--split", choices=("train", "eval", "fresh"), default="train")

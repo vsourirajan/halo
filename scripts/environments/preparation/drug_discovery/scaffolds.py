@@ -326,6 +326,75 @@ def audit_contamination(
     }
 
 
+def measure_prompt_diversity(
+    rows: list[dict[str, Any]],
+    *,
+    max_pairs_per_group: int = 1000,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Quantify prompt diversity via pairwise word 5-gram / 8-gram Jaccard overlap and distinct n-gram ratios,
+    reported both overall and per ``task_family`` (lower Jaccard & higher distinct ratio = more diverse)."""
+    import random as _random
+    from collections import defaultdict as _defaultdict
+
+    def _stats(subset: list[dict[str, Any]]) -> dict[str, Any]:
+        texts = [_normalize_text(str(r.get("prompt", ""))) for r in subset]
+        n = len(texts)
+        if n == 0:
+            return {"count": 0}
+        ng5_list = [_word_ngrams(t, 5) for t in texts]
+        ng8_list = [_word_ngrams(t, 8) for t in texts]
+        tot5 = sum(len(s) for s in ng5_list)
+        tot8 = sum(len(s) for s in ng8_list)
+        uniq5 = len(set().union(*ng5_list)) if ng5_list else 0
+        uniq8 = len(set().union(*ng8_list)) if ng8_list else 0
+
+        if n < 2:
+            return {
+                "count": n,
+                "distinct_5gram_ratio": round(uniq5 / max(tot5, 1), 4),
+                "distinct_8gram_ratio": round(uniq8 / max(tot8, 1), 4),
+                "mean_pairwise_jaccard_5gram": 0.0,
+                "max_pairwise_jaccard_5gram": 0.0,
+                "mean_pairwise_jaccard_8gram": 0.0,
+                "max_pairwise_jaccard_8gram": 0.0,
+            }
+
+        all_pairs = [(i, j) for i in range(n) for j in range(i + 1, n)]
+        if len(all_pairs) > max_pairs_per_group:
+            rng = _random.Random(seed)
+            pairs = rng.sample(all_pairs, max_pairs_per_group)
+        else:
+            pairs = all_pairs
+
+        j5_vals: list[float] = []
+        j8_vals: list[float] = []
+        for i, j in pairs:
+            u5 = len(ng5_list[i] | ng5_list[j])
+            j5_vals.append(len(ng5_list[i] & ng5_list[j]) / u5 if u5 else 0.0)
+            u8 = len(ng8_list[i] | ng8_list[j])
+            j8_vals.append(len(ng8_list[i] & ng8_list[j]) / u8 if u8 else 0.0)
+
+        return {
+            "count": n,
+            "pairs_evaluated": len(pairs),
+            "distinct_5gram_ratio": round(uniq5 / max(tot5, 1), 4),
+            "distinct_8gram_ratio": round(uniq8 / max(tot8, 1), 4),
+            "mean_pairwise_jaccard_5gram": round(sum(j5_vals) / len(j5_vals), 4),
+            "max_pairwise_jaccard_5gram": round(max(j5_vals), 4),
+            "mean_pairwise_jaccard_8gram": round(sum(j8_vals) / len(j8_vals), 4),
+            "max_pairwise_jaccard_8gram": round(max(j8_vals), 4),
+        }
+
+    by_fam: dict[str, list[dict[str, Any]]] = _defaultdict(list)
+    for r in rows:
+        by_fam[str(r.get("task_family", "default"))].append(r)
+    return {
+        "overall": _stats(rows),
+        "by_family": {fam: _stats(items) for fam, items in sorted(by_fam.items())},
+    }
+
+
 def load_jsonl(path: Path) -> list[dict[str, Any]]:
     with path.open(encoding="utf-8") as fh:
         return [json.loads(line) for line in fh if line.strip()]

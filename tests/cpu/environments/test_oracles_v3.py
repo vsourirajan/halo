@@ -1,38 +1,54 @@
 #!/usr/bin/env python
-"""Verification tests for Authentic Hard v3 5-family drug-discovery oracles:
-- Independent optimal-funnel solvability within assay_budget
-- Brute-force impossibility (total assay cells > assay_budget)
-- Zero SMILES-vs-descriptor contradictions (verified against RDKit when available)
-- >25-row KB tables on pocket_pharmacophore_3d and protein_epistasis_design
-- Natural prompts with zero leaked benchmark tags or raw Python syntax."""
+"""Verification tests for randomized Authentic Hard v3 5-family drug-discovery oracles, n-gram diversity metric,
+and strict logical-integrity round-trip guard."""
 
 import json
 import math
 
 from halo.environments.tasks.drug_discovery_grader import drug_discovery_reward
+from scripts.environments.preparation.drug_discovery.nebius_synthesize import validate_round_trip
 from scripts.environments.preparation.drug_discovery.oracles import load_molecule_pool
-from scripts.environments.preparation.drug_discovery.oracles_v3 import V3_TASK_FAMILIES, generate_v3_tasks
-from scripts.environments.preparation.drug_discovery.scaffolds import HAS_RDKIT, compute_rdkit_descriptors
+from scripts.environments.preparation.drug_discovery.oracles_v3 import (
+    V3_TASK_FAMILIES,
+    _has_nitrile,
+    generate_v3_tasks,
+)
+from scripts.environments.preparation.drug_discovery.scaffolds import (
+    HAS_RDKIT,
+    compute_rdkit_descriptors,
+    measure_prompt_diversity,
+)
 
 
 def _solve_v3(row: dict) -> tuple[str, int]:
     fam = row["task_family"]
     wb = json.loads(row["workbench"])
+    spec = row["oracle_spec"]
     mols = wb.get("molecules") or {}
     assays = wb.get("assays") or {}
     kb = wb.get("kb") or {}
 
     if fam == "pocket_pharmacophore_3d":
         assert len(kb["pocket_residues"]) == 40
+        target_reg = spec["target_region"]
+        geo_mode = spec["geo_mode"]
         lines = []
         for r in kb["pocket_residues"]:
-            if r["site_region"] == "orthosteric_core" and r["conserved_ligand_contact"] != "None":
-                ax, ay, az = r["anchor_xyz"]
-                vx, vy, vz = r["direction_vec"]
-                n = math.sqrt(vx * vx + vy * vy + vz * vz)
-                d = r["ideal_contact_dist_A"]
-                lines.append(f"{ax + d * vx / n:.2f},{ay + d * vy / n:.2f},{az + d * vz / n:.2f},{r['conserved_ligand_contact']}")
-        assert len(lines) == 4
+            if r["site_region"] == target_reg and r["conserved_ligand_contact"] != "None":
+                if geo_mode == "vector_projection":
+                    ax, ay, az = r["anchor_xyz"]
+                    vx, vy, vz = r["direction_vec"]
+                    n = math.sqrt(vx * vx + vy * vy + vz * vz)
+                    d = r["ideal_contact_dist_A"]
+                    px, py, pz = ax + d * vx / n, ay + d * vy / n, az + d * vz / n
+                else:
+                    a, b, c = r["atom_a_xyz"], r["atom_b_xyz"], r["atom_c_xyz"]
+                    wa, wb_w, wc = r["weights_abc"]
+                    px = wa * a[0] + wb_w * b[0] + wc * c[0]
+                    py = wa * a[1] + wb_w * b[1] + wc * c[1]
+                    pz = wa * a[2] + wb_w * b[2] + wc * c[2]
+                lines.append(f"{px:.2f},{py:.2f},{pz:.2f},{r['conserved_ligand_contact']}")
+        assert len(lines) == spec["n_sites"]
         return "\n".join(lines), 0
 
     if fam == "protein_epistasis_design":
@@ -48,18 +64,20 @@ def _solve_v3(row: dict) -> tuple[str, int]:
             bind = singles[ma]["ddg_bind_kcal"] + singles[mb]["ddg_bind_kcal"] + ep["ddg_bind_epistasis"]
             fold = singles[ma]["ddg_fold_kcal"] + singles[mb]["ddg_fold_kcal"] + ep["ddg_fold_epistasis"]
             expr = singles[ma]["expression_rel"] * singles[mb]["expression_rel"] * ep["expression_factor"]
-            if bind <= -1.80 and fold <= 0.20 and expr >= 0.75:
+            if bind <= spec["bind_cut"] + 1e-9 and fold <= spec["fold_cut"] + 1e-9 and expr >= spec["expr_cut"] - 1e-9:
                 free[vid] = bind
         calls = 0
         surv = {}
         for vid, bind in free.items():
             calls += 1
-            if assays[vid]["Tm_C"] >= 62.0:
-                surv[vid] = bind
-        return min(surv, key=lambda k: surv[k]), calls
+            if assays[vid]["Tm_C"] >= spec["tm_cut"] - 1e-9:
+                surv[vid] = (bind, assays[vid]["Tm_C"])
+        if spec["objective"] == "min_ddg_bind":
+            return min(surv, key=lambda k: surv[k][0]), calls
+        return max(surv, key=lambda k: surv[k][1]), calls
 
     if fam == "pharmacophore_sar_induction":
-        rule = row["oracle_spec"]["rule_desc"]
+        rule = spec["rule_desc"]
         keys = (
             "mw", "logp", "tpsa", "hbd", "hba", "rot_bonds",
             "aromatic_rings", "has_heterocycle", "has_halogen", "has_amide", "has_sulfonamide",
@@ -71,17 +89,18 @@ def _solve_v3(row: dict) -> tuple[str, int]:
 
     if fam == "lead_optimization_blind":
         ref = assays["REF_LEAD"]
-        kill_order = row["oracle_spec"]["kill_order"]
+        p_liab = spec["primary_liab"]
+        s_liab = spec["sec_liab"]
         checks = {
-            "cyp3a4": lambda a: a["cyp3a4"] <= ref["cyp3a4"] - 0.10 + 1e-9,
-            "binding_affinity": lambda a: a["binding_affinity"] <= ref["binding_affinity"] + 0.30 + 1e-9,
-            "herg": lambda a: a["herg"] <= ref["herg"] + 0.10 + 1e-9,
-            "shape_tanimoto": lambda a: a["shape_tanimoto"] >= 0.70,
-            "binding_prob": lambda a: a["binding_prob"] > 0.70,
+            p_liab: lambda a: a[p_liab] <= ref[p_liab] - spec["liab_drop"] + 1e-9,
+            s_liab: lambda a: a[s_liab] <= ref[s_liab] + spec["sec_tol"] + 1e-9,
+            "binding_affinity": lambda a: a["binding_affinity"] <= ref["binding_affinity"] + spec["aff_tol"] + 1e-9,
+            "shape_tanimoto": lambda a: a["shape_tanimoto"] >= spec["shape_cut"] - 1e-9,
+            "binding_prob": lambda a: a["binding_prob"] > spec["bp_cut"] - 1e-9,
         }
         alive = [mid for mid in mols if mid != "REF_LEAD"]
         calls = 0
-        for assay_name in kill_order:
+        for assay_name in spec["kill_order"]:
             nxt = []
             for mid in alive:
                 calls += 1
@@ -92,8 +111,7 @@ def _solve_v3(row: dict) -> tuple[str, int]:
         return alive[0], calls
 
     if fam == "smiles_admet_efficiency":
-        screen = row["oracle_spec"]["screen"]
-        # Must expose ONLY smiles + heavy_atoms (no boolean cheat-sheet!)
+        screen = spec["screen"]
         for m in mols.values():
             assert set(m.keys()) == {"smiles", "heavy_atoms"}
         if not HAS_RDKIT:
@@ -107,8 +125,16 @@ def _solve_v3(row: dict) -> tuple[str, int]:
                 ok = bool(d["has_amide"]) and not bool(d["has_halogen"])
             elif screen == "halogenated_non_sulfonamide":
                 ok = bool(d["has_halogen"]) and not bool(d["has_sulfonamide"])
-            else:
+            elif screen == "non_acid_amide_or_sulfonamide":
                 ok = (bool(d["has_sulfonamide"]) or bool(d["has_amide"])) and not bool(d["has_carboxylic_acid"])
+            elif screen == "halogenated_amide":
+                ok = bool(d["has_amide"]) and bool(d["has_halogen"])
+            elif screen == "nitrile_non_halogen":
+                ok = _has_nitrile(m["smiles"]) and not bool(d["has_halogen"])
+            elif screen == "halogen_diaromatic_non_acid":
+                ok = bool(d["has_halogen"]) and int(d["aromatic_rings"]) >= 2 and not bool(d["has_carboxylic_acid"])
+            else:
+                ok = bool(d["has_heterocycle"]) and not bool(d["has_halogen"]) and not bool(d["has_sulfonamide"])
             if ok:
                 free.append(mid)
         assert len(free) == 5, f"Expected 5 SMILES survivors, got {len(free)}"
@@ -116,35 +142,40 @@ def _solve_v3(row: dict) -> tuple[str, int]:
         s1 = []
         for mid in free:
             calls += 1
-            if 1.37 * assays[mid]["pIC50"] / mols[mid]["heavy_atoms"] >= 0.30:
+            if 1.37 * assays[mid]["pIC50"] / mols[mid]["heavy_atoms"] >= spec["le_cut"] - 1e-9:
                 s1.append(mid)
         s2 = []
         for mid in s1:
             calls += 1
-            if assays[mid]["pIC50"] - assays[mid]["logD"] >= 4.20:
+            if assays[mid]["pIC50"] - assays[mid]["logD"] >= spec["lle_cut"] - 1e-9:
                 s2.append(mid)
         scored = {}
         for mid in s2:
             calls += 1
-            if assays[mid]["cl_int"] <= 25.0:
-                scored[mid] = (assays[mid]["pIC50"] - assays[mid]["logD"]) - 0.05 * assays[mid]["cl_int"]
+            if assays[mid]["cl_int"] <= spec["cl_cut"] + 1e-9:
+                le_v = 1.37 * assays[mid]["pIC50"] / mols[mid]["heavy_atoms"]
+                lle_v = assays[mid]["pIC50"] - assays[mid]["logD"]
+                if spec["rank_obj"] == "max_le":
+                    scored[mid] = le_v
+                elif spec["rank_obj"] == "max_lle":
+                    scored[mid] = lle_v
+                else:
+                    scored[mid] = lle_v - spec["cl_weight"] * assays[mid]["cl_int"]
         return max(scored, key=lambda k: scored[k]), calls
 
     raise AssertionError(f"Unhandled family: {fam}")
 
 
-def test_all_5_v3_families_natural_solvable_and_rdkit_consistent():
+def test_all_5_randomized_v3_families_solvable_and_rdkit_consistent():
     pool = load_molecule_pool(None)
-    rows = generate_v3_tasks(pool, count=len(V3_TASK_FAMILIES) * 6, seed=999, split_tag="TS")
-    assert len(rows) == 30
+    rows = generate_v3_tasks(pool, count=len(V3_TASK_FAMILIES) * 10, seed=999, split_tag="TS")
+    assert len(rows) == 50
 
     forbidden_tokens = ("SMDD Type", "== true", "!= 'None'", "series #", "campaign #")
     for row in rows:
         for tok in forbidden_tokens:
             assert tok not in row["prompt"], f"{row['id']} leaked tag {tok!r}"
-
         wb = json.loads(row["workbench"])
-        # Zero SMILES-vs-descriptor contradictions!
         if HAS_RDKIT:
             for mid, m in (wb.get("molecules") or {}).items():
                 if "smiles" in m:
@@ -172,3 +203,52 @@ def test_all_5_v3_families_natural_solvable_and_rdkit_consistent():
             assert drug_discovery_reward(wrapper, row["answer"], row) == 1.0
         else:
             assert drug_discovery_reward(solved, row["answer"], row) == 1.0
+
+    # Verify parametric randomization actually exercises multiple modes across rows!
+    pocket_modes = {r["oracle_spec"]["geo_mode"] for r in rows if r["task_family"] == "pocket_pharmacophore_3d"}
+    assert pocket_modes == {"vector_projection", "weighted_centroid"}
+    epistasis_objs = {r["oracle_spec"]["objective"] for r in rows if r["task_family"] == "protein_epistasis_design"}
+    assert epistasis_objs == {"min_ddg_bind", "max_tm"}
+    lead_liabs = {r["oracle_spec"]["primary_liab"] for r in rows if r["task_family"] == "lead_optimization_blind"}
+    assert len(lead_liabs) >= 2
+
+
+def test_strict_round_trip_guard_catches_and_to_or_and_dropped_thresholds():
+    orig = (
+        "Screen `CMPD_01` through `CMPD_14` under a 10-call budget (`pIC50`, `logD`, `cl_int`). "
+        "Eligible structures must contain an amide linkage and contain NO halogen atoms (F, Cl, Br, or I). "
+        "Require LE >= 0.30, LLE >= 4.20, and cl_int <= 25.0. Wrap your final answer in \\boxed{...}."
+    )
+    # Valid faithful paraphrase passes
+    good = (
+        "Team note: please evaluate CMPD_01 through CMPD_14 with our 10-call assay cap across pIC50, logD, and cl_int. "
+        "Only candidates carrying an amide group without any halogen (F, Cl, Br, or I) are eligible. "
+        "Acceptance cutoffs are LE >= 0.30, LLE >= 4.2, and cl_int <= 25. Wrap your final answer in \\boxed{...}."
+    )
+    ok, missing = validate_round_trip(orig, good)
+    assert ok, f"Valid rewrite rejected: {missing}"
+
+    # Introducing 'or' to flip AND -> OR must be caught!
+    bad_or = good.replace("without any halogen", "or contain no halogen")
+    ok_or, miss_or = validate_round_trip(orig, bad_or)
+    assert not ok_or and "<introduced_logic_or>" in miss_or
+
+    # Dropping a numeric cutoff must be caught!
+    bad_num = good.replace("4.2", "4.0")
+    ok_num, miss_num = validate_round_trip(orig, bad_num)
+    assert not ok_num and any(m.startswith("<dropped_nums:") for m in miss_num)
+
+
+def test_measure_prompt_diversity_distinguishes_templated_vs_varied_prompts():
+    ident = [{"task_family": "a", "prompt": "Please analyze compound CMPD_01 for target TYK2 with threshold 0.30 and return boxed answer."} for _ in range(4)]
+    varied = [
+        {"task_family": "a", "prompt": "Email from chemistry lead: review CMPD_01 potency against TYK2 under budget 10."},
+        {"task_family": "a", "prompt": "ELN bench log entry: screen fourteen kinase inhibitors for microsomal stability and clearance."},
+        {"task_family": "a", "prompt": "Governance deck summary: prioritize oral CNS analogs minimizing hERG risk below threshold."},
+        {"task_family": "a", "prompt": "CRO work order ticket: run epistasis calculations on sixteen double mutants prior to DSF."},
+    ]
+    d_ident = measure_prompt_diversity(ident)
+    d_varied = measure_prompt_diversity(varied)
+    assert d_ident["overall"]["mean_pairwise_jaccard_5gram"] == 1.0
+    assert d_varied["overall"]["mean_pairwise_jaccard_5gram"] == 0.0
+    assert d_varied["overall"]["distinct_5gram_ratio"] > d_ident["overall"]["distinct_5gram_ratio"]

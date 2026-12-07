@@ -18,7 +18,11 @@ from typing import Any
 
 from openai import AsyncOpenAI
 
-from scripts.environments.preparation.drug_discovery.scaffolds import load_jsonl, save_jsonl
+from scripts.environments.preparation.drug_discovery.scaffolds import (
+    load_jsonl,
+    measure_prompt_diversity,
+    save_jsonl,
+)
 
 DEFAULT_NEBIUS_BASE_URL = "https://api.tokenfactory.nebius.com/v1"
 DEFAULT_GENERATOR_MODEL = "openai/gpt-oss-120b"
@@ -66,31 +70,112 @@ def _load_env_file(path: Path) -> None:
         key, val = line.split("=", 1)
         os.environ.setdefault(key.strip(), val.strip().strip('"').strip("'"))
 
-_GENERATOR_SYSTEM = (
-    "You are a senior medicinal chemist authoring realistic drug-discovery benchmark tasks. "
-    "Rewrite the user's draft task into a concise, realistic scientific brief (different domain framing and natural "
-    "prose—not boilerplate, and do NOT include internal labels like 'Task family:' or 'SMDD Type X') while "
-    "preserving EVERY molecule/variant/table identifier, EVERY numerical threshold, EVERY tool name, and the EXACT "
-    "final-answer formatting instruction verbatim. Output ONLY the rewritten prompt."
+_PERSONAS: tuple[str, ...] = (
+    "a concise project-lead email to a computational chemist",
+    "an Electronic Lab Notebook (ELN) bench handoff note",
+    "a CRO / DMPK screening work-order ticket with acceptance criteria",
+    "a project-governance milestone briefing note",
+    "a direct Slack/Teams handoff message from a medicinal chemistry colleague",
+    "a structural-biology & biophysics assay debrief memo",
+    "a hit-to-lead candidate nomination packet excerpt",
+    "a formal screening study charter",
 )
 
-_ID_TOKEN_RE = re.compile(r"\b(?:CMPD|HIT|PAT|CHEM|SAR|HOP|OPT|ASM|REF|FRAG|TR|TE)_[A-Z0-9_]+\b")
+_GENERATOR_SYSTEM = (
+    "You are a senior pharmaceutical R&D scientist authoring realistic drug-discovery tasks. "
+    "Rewrite the draft task in the requested communication style with genuinely fresh phrasing, sentence structure, "
+    "and realistic scientific context (do NOT copy boilerplate sentences verbatim and do NOT include internal tags "
+    "like 'Task family:' or 'SMDD Type X').\n"
+    "STRICT INVARIANTS — violating ANY of these invalidates the task:\n"
+    "1. Preserve EVERY compound/variant/table/region/assay/tool identifier verbatim (e.g. OPT_01, REF_LEAD, DM_01, "
+    "CMPD_01, pocket_residues, orthosteric_core, single_mutants, epistasis_pairs, train_summary, inspect_molecule, "
+    "eval_predicate, cyp3a4, herg, cl_int, Tm_C, pIC50, logD, anchor_xyz, direction_vec, atom_a_xyz, weights_abc).\n"
+    "2. Preserve EVERY numerical threshold, coordinate, count, and assay budget exactly.\n"
+    "3. NEVER alter boolean logic: NEVER change 'and' to 'or', NEVER drop a negation ('NO halogen', 'NO sulfonamide', "
+    "'NO carboxylic acid', 'NEITHER ... NOR'), and NEVER flip the direction of an inequality or ranking objective.\n"
+    "4. Preserve the EXACT final-answer formatting instruction verbatim.\n"
+    "Output ONLY the rewritten prompt."
+)
+
+_ID_TOKEN_RE = re.compile(r"\b(?:CMPD|HIT|PAT|CHEM|SAR|HOP|OPT|ASM|REF|FRAG|DM|TR|TE)_[A-Z0-9_]+\b")
+_BACKTICK_IDENT_RE = re.compile(r"`([A-Za-z_][A-Za-z0-9_]*)`")
+_NUM_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_])-?\d+(?:\.\d+)?(?![A-Za-z0-9_])")
+_EXPLICIT_EXCLUSION_RE = re.compile(r"\b(?:NO\s+[a-z]+|NEITHER\b|must\s+not\b|excluding\b)")
+_ANY_NEG_RE = re.compile(r"\b(?:no|not|neither|nor|without|exclude|excluding|ignore|ignoring|omit|free of|lack|lacking|non-)\b", re.I)
+_OR_LOGIC_RE = re.compile(r"\bor\b", re.I)
+_SMALL_NUM_WORDS = {
+    "2": "two", "3": "three", "4": "four", "5": "five", "6": "six", "7": "seven",
+    "8": "eight", "9": "nine", "10": "ten", "12": "twelve", "14": "fourteen", "16": "sixteen",
+}
 _FORMAT_CUES = ("\\boxed{", "<final_answer>", "[Answer:", "((", "```python", "x,y,z,type")
 
 
 def _extract_required_literals(prompt: str) -> list[str]:
-    literals = sorted(set(_ID_TOKEN_RE.findall(prompt)))
+    literals = set(_ID_TOKEN_RE.findall(prompt))
+    # Preserve every backticked technical identifier (table names, assay names, region names, tool names)
+    for ident in _BACKTICK_IDENT_RE.findall(prompt):
+        if len(ident) >= 3:
+            literals.add(ident)
+    out = sorted(literals)
     for cue in _FORMAT_CUES:
         if cue in prompt:
-            literals.append(cue)
-    return literals
+            out.append(cue)
+    return out
 
 
-def validate_round_trip(original_prompt: str, rewritten_prompt: str) -> tuple[bool, list[str]]:
-    """Every required ID token and format wrapper from ``original_prompt`` must appear verbatim in ``rewritten_prompt``."""
+def _normalize_dashes(text: str) -> str:
+    return text.replace("\u2212", "-").replace("\u2013", "-").replace("\u2014", "-")
+
+
+def _numeric_values(text: str) -> set[str]:
+    vals: set[str] = set()
+    for tok in _NUM_TOKEN_RE.findall(_normalize_dashes(text)):
+        try:
+            vals.add(f"{float(tok):.4g}")
+        except ValueError:
+            pass
+    return vals
+
+
+def validate_round_trip(
+    original_prompt: str,
+    rewritten_prompt: str,
+    *,
+    task_family: str = "",
+) -> tuple[bool, list[str]]:
+    """Strict round-trip guard: verifies every ID/identifier, format cue, numeric threshold, explicit exclusion,
+    and conjunction/disjunction fidelity so LLM paraphrasing never corrupts ground-truth logic."""
     missing = [lit for lit in _extract_required_literals(original_prompt) if lit not in rewritten_prompt]
-    if len(rewritten_prompt.strip()) < 40:
+    if len(rewritten_prompt.strip()) < 60:
         missing.append("<too_short>")
+
+    # Every numeric threshold / budget / coordinate must survive (allowing spelled-out small counts like 'eight').
+    orig_nums = _numeric_values(original_prompt)
+    new_nums = _numeric_values(rewritten_prompt)
+    low_rew = rewritten_prompt.lower()
+    dropped_nums = []
+    for num in sorted(orig_nums - new_nums):
+        word = _SMALL_NUM_WORDS.get(num)
+        if word and re.search(rf"\b{word}\b", low_rew):
+            continue
+        dropped_nums.append(num)
+    if dropped_nums:
+        missing.append(f"<dropped_nums:{','.join(dropped_nums[:6])}>")
+
+    # Preserve explicit exclusions ('NO halogen', 'NEITHER ... NOR', 'excluding rim').
+    if _EXPLICIT_EXCLUSION_RE.search(original_prompt) and not _ANY_NEG_RE.search(rewritten_prompt):
+        missing.append("<dropped_negation>")
+
+    # Guard against accidental AND -> OR logic flips on conjunctive filter/gating families.
+    if task_family not in ("pharmacophore_sar_induction", "pocket_pharmacophore_3d"):
+        def _count_logic_or(txt: str) -> int:
+            cleaned = re.sub(r"\bBr,?\s+or\s+I\b", "", txt, flags=re.I)
+            cleaned = re.sub(r"\bno\s+[a-z\s,]+?\bor\b", "", cleaned, flags=re.I)
+            return len(_OR_LOGIC_RE.findall(cleaned))
+
+        if _count_logic_or(rewritten_prompt) > _count_logic_or(original_prompt):
+            missing.append("<introduced_logic_or>")
+
     return not missing, missing
 
 
@@ -100,7 +185,9 @@ async def _rewrite_prompt(
     *,
     model: str,
     temperature: float,
+    persona_index: int = 0,
 ) -> tuple[str, dict[str, int]]:
+    persona = _PERSONAS[persona_index % len(_PERSONAS)]
     resp = await client.chat.completions.create(
         model=model,
         temperature=temperature,
@@ -110,9 +197,10 @@ async def _rewrite_prompt(
             {
                 "role": "user",
                 "content": (
-                    f"Task family: {row.get('task_family')}\n"
-                    f"Draft prompt:\n{row['prompt']}\n\n"
-                    "Rewrite cleanly while preserving every ID, numeric threshold, tool name, and answer format."
+                    f"Write in the style of {persona}.\n\n"
+                    f"Draft task:\n{row['prompt']}\n\n"
+                    "Rewrite with fresh, varied phrasing and structure while preserving EVERY identifier, "
+                    "numeric threshold, boolean/exclusion logic, tool/table name, and exact final-answer format."
                 ),
             },
         ],
@@ -219,27 +307,41 @@ async def process_rows(
         "verifier_completion_tokens": 0,
     }
 
-    async def _handle(row: dict[str, Any]) -> dict[str, Any] | None:
+    async def _handle(idx_row: int, row: dict[str, Any]) -> dict[str, Any] | None:
         nonlocal done_count
         async with sem:
             t0 = time.monotonic()
             out = dict(row)
             if not skip_rewrite:
-                try:
-                    rewritten, g_usage = await _rewrite_prompt(client, row, model=generator_model, temperature=0.7)
-                    stats["generator_prompt_tokens"] += g_usage["prompt_tokens"]
-                    stats["generator_completion_tokens"] += g_usage["completion_tokens"]
-                    ok, missing = validate_round_trip(row["prompt"], rewritten)
-                    if ok:
-                        out["prompt"] = rewritten
-                        out["prompt_source"] = f"nebius:{generator_model}"
-                        stats["rewrite_accepted"] += 1
-                    else:
-                        out["prompt_source"] = "oracle_fallback"
-                        out["rewrite_rejected_missing"] = missing
-                        stats["rewrite_fallback"] += 1
-                except Exception as exc:
-                    out["prompt_source"] = f"oracle_error:{type(exc).__name__}"
+                accepted = False
+                last_missing: list[str] = []
+                # Up to 2 attempts with rotating personas so a single strict-guard rejection retries cleanly.
+                for attempt in range(2):
+                    try:
+                        rewritten, g_usage = await _rewrite_prompt(
+                            client,
+                            row,
+                            model=generator_model,
+                            temperature=0.85 if attempt == 0 else 0.55,
+                            persona_index=idx_row + attempt * 3,
+                        )
+                        stats["generator_prompt_tokens"] += g_usage["prompt_tokens"]
+                        stats["generator_completion_tokens"] += g_usage["completion_tokens"]
+                        ok, missing = validate_round_trip(
+                            row["prompt"], rewritten, task_family=str(row.get("task_family", ""))
+                        )
+                        if ok:
+                            out["prompt"] = rewritten
+                            out["prompt_source"] = f"nebius:{generator_model}"
+                            stats["rewrite_accepted"] += 1
+                            accepted = True
+                            break
+                        last_missing = missing
+                    except Exception as exc:
+                        last_missing = [f"error:{type(exc).__name__}"]
+                if not accepted:
+                    out["prompt_source"] = "oracle_fallback"
+                    out["rewrite_rejected_missing"] = last_missing
                     stats["rewrite_fallback"] += 1
 
             kept_row: dict[str, Any] | None = out
@@ -275,8 +377,10 @@ async def process_rows(
                 )
             return kept_row
 
-    results = await asyncio.gather(*(_handle(r) for r in rows))
+    results = await asyncio.gather(*(_handle(i, r) for i, r in enumerate(rows)))
     kept = [r for r in results if r is not None]
+    stats["diversity_before"] = measure_prompt_diversity(rows)
+    stats["diversity_after"] = measure_prompt_diversity(kept)
     return kept, stats
 
 
