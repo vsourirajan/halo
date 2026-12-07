@@ -75,6 +75,9 @@ _FORMATS_WITH_INSTRUCTIONS: tuple[tuple[str, str], ...] = (
 )
 
 _MC_LETTER_RE = re.compile(r"^\(?([A-Ja-j])\)?\.?$")
+_MC_OPT_A_RE = re.compile(r"(?:^|\n|\s)(?:\(?A[).:]|\*\*A\*\*|A\s*[-–:])")
+_MC_OPT_B_RE = re.compile(r"(?:^|\n|\s)(?:\(?B[).:]|\*\*B\*\*|B\s*[-–:])")
+_VISUAL_REF_RE = re.compile(r"\b(?:shown in the (?:figure|diagram|graph|image|picture)|refer to the (?:figure|diagram|image)|see figure\s*\d*)\b", re.I)
 _CLEAN_NUM_RE = re.compile(r"^[+-]?\d+(?:,\d{3})*(?:\.\d+)?(?:[eE][+-]?\d+)?$")
 
 
@@ -253,7 +256,9 @@ def _parse_webinstruct_row(raw: dict[str, Any], rng: random.Random, source: str,
     a = str(raw.get("answer") or "").strip()
     atype = str(raw.get("answer_type") or "").strip()
     cat = str(raw.get("category") or "Other").strip()
-    if len(q) < 20 or len(q) > 2500 or not a:
+    if len(q) < 40 or len(q) > 2500 or not a:
+        return None
+    if _VISUAL_REF_RE.search(q):
         return None
 
     fmt_id, fmt_instr = rng.choice(_FORMATS_WITH_INSTRUCTIONS)
@@ -284,6 +289,9 @@ def _parse_webinstruct_row(raw: dict[str, Any], rng: random.Random, source: str,
     elif atype == "Multiple Choice":
         m = _MC_LETTER_RE.fullmatch(a)
         if not m:
+            return None
+        # Reject broken MC questions that omit explicit choice options in the prompt text.
+        if not (_MC_OPT_A_RE.search(q) and _MC_OPT_B_RE.search(q)):
             return None
         lit_type, match_rule, expected = "string", {"rule": "string_eq"}, m.group(1).upper()
     else:
@@ -387,41 +395,66 @@ def build_instruction_following_rows(
     source: str,
     prefix: str,
 ) -> list[dict[str, Any]]:
-    """Deterministic multi-constraint instruction-following & format-diversity tasks across all 15+ answer wrappers
-    and custom output regexes (protects Step 4 Instruction Following without LLM hallucination)."""
+    """Hard v2 deterministic multi-constraint instruction-following & format-diversity tasks across all 15 answer
+    wrappers and custom output regexes (fixes backtick parsing and scales difficulty to avoid Pass@8 saturation)."""
     rng = random.Random(seed)
     elements = [
-        ("Carbon", "C", 12.011, "nonmetal"),
-        ("Nitrogen", "N", 14.007, "nonmetal"),
-        ("Oxygen", "O", 15.999, "nonmetal"),
-        ("Fluorine", "F", 18.998, "halogen"),
-        ("Phosphorus", "P", 30.974, "nonmetal"),
-        ("Sulfur", "S", 32.06, "nonmetal"),
-        ("Chlorine", "Cl", 35.45, "halogen"),
-        ("Bromine", "Br", 79.904, "halogen"),
-        ("Sodium", "Na", 22.99, "metal"),
-        ("Potassium", "K", 39.098, "metal"),
-        ("Magnesium", "Mg", 24.305, "metal"),
-        ("Calcium", "Ca", 40.078, "metal"),
-        ("Iron", "Fe", 55.845, "metal"),
-        ("Zinc", "Zn", 65.38, "metal"),
+        ("Carbon", "C", 12.011, "nonmetal", 4),
+        ("Nitrogen", "N", 14.007, "nonmetal", 3),
+        ("Oxygen", "O", 15.999, "nonmetal", 2),
+        ("Fluorine", "F", 18.998, "halogen", 1),
+        ("Phosphorus", "P", 30.974, "nonmetal", 5),
+        ("Sulfur", "S", 32.06, "nonmetal", 6),
+        ("Chlorine", "Cl", 35.45, "halogen", 1),
+        ("Bromine", "Br", 79.904, "halogen", 1),
+        ("Iodine", "I", 126.904, "halogen", 1),
+        ("Sodium", "Na", 22.99, "metal", 1),
+        ("Potassium", "K", 39.098, "metal", 1),
+        ("Magnesium", "Mg", 24.305, "metal", 2),
+        ("Calcium", "Ca", 40.078, "metal", 2),
+        ("Iron", "Fe", 55.845, "metal", 3),
+        ("Cobalt", "Co", 58.933, "metal", 3),
+        ("Nickel", "Ni", 58.693, "metal", 2),
+        ("Copper", "Cu", 63.546, "metal", 2),
+        ("Zinc", "Zn", 65.38, "metal", 2),
+        ("Selenium", "Se", 78.971, "nonmetal", 6),
+        ("Boron", "B", 10.81, "metalloid", 3),
     ]
     rows: list[dict[str, Any]] = []
     for i in range(count):
         kind = i % 5
-        fmt_id, fmt_instr = _FORMATS_WITH_INSTRUCTIONS[i % len(_FORMATS_WITH_INSTRUCTIONS)]
+        # Use rng.choice so every IF kind spans all 15 answer wrappers uniformly.
+        fmt_id, fmt_instr = rng.choice(_FORMATS_WITH_INSTRUCTIONS)
         if kind == 0:
-            # Multi-condition filtering + alphabetical sorted join with exact delimiter
-            subset = rng.sample(elements, 6)
-            target_cls = rng.choice(["nonmetal", "halogen", "metal"])
-            mw_cut = round(rng.uniform(15.0, 45.0), 1)
-            qual = sorted(sym for _, sym, mw, cls in subset if cls == target_cls and mw >= mw_cut)
-            expected = "|".join(qual) if qual else "NONE"
-            table = "\n".join(f"- {name} ({sym}): atomic_mass={mw}, class={cls}" for name, sym, mw, cls in subset)
+            # 16-row compound table: 4 simultaneous filters + custom secondary sort + custom delimiter
+            subset = rng.sample(elements, 16)
+            excl_cls = rng.choice(["nonmetal", "halogen", "metal"])
+            mw_lo = round(rng.uniform(14.0, 28.0), 1)
+            mw_hi = round(rng.uniform(56.0, 95.0), 1)
+            min_val = rng.choice([2, 3])
+            excl_letter = rng.choice(["a", "o", "i"])
+            delim = rng.choice(["|", ";", "/"])
+            qual_items = [
+                (name, sym, mw, cls, val)
+                for name, sym, mw, cls, val in subset
+                if cls != excl_cls and mw_lo <= mw <= mw_hi and val >= min_val and excl_letter not in name.lower()
+            ]
+            # Sort by valence DESC, then atomic_mass ASC, then symbol ASC
+            qual_items.sort(key=lambda t: (-t[4], t[2], t[1]))
+            expected = delim.join(t[1] for t in qual_items) if qual_items else "NONE"
+            table = "\n".join(
+                f"- {name} ({sym}): atomic_mass={mw}, class={cls}, max_valence={val}"
+                for name, sym, mw, cls, val in subset
+            )
             prompt = (
-                f"Given the table below, list the chemical symbols of all entries with class={target_cls} and "
-                f"atomic_mass >= {mw_cut}, sorted alphabetically and joined by '|' with no spaces (output NONE if "
-                f"none qualify).\n\n{table}\n\n{fmt_instr}"
+                f"From the 16 entries below, keep ONLY elements satisfying ALL 4 rules:\n"
+                f"  1. class != {excl_cls}\n"
+                f"  2. {mw_lo} <= atomic_mass <= {mw_hi}\n"
+                f"  3. max_valence >= {min_val}\n"
+                f"  4. element name does NOT contain the letter '{excl_letter}' (case-insensitive)\n"
+                f"Sort qualifying entries by max_valence DESCENDING, then atomic_mass ASCENDING, then symbol alphabetically, "
+                f"and join ONLY their chemical symbols with '{delim}' and no spaces (output NONE if none qualify).\n\n"
+                f"{table}\n\n{fmt_instr}"
             )
             rows.append(
                 normalize_row(
@@ -438,16 +471,23 @@ def build_instruction_following_rows(
                 )
             )
         elif kind == 1:
-            # Exact unit conversion + rounding instruction with custom output_regex
-            conc_um = round(rng.uniform(0.05, 85.0), 3)
-            vol_ml = round(rng.uniform(2.0, 50.0), 1)
-            # nanomoles = conc (uM = nmol/mL) * vol (mL)
-            nmol = round(conc_um * vol_ml, 2)
-            tag = rng.choice(["RESULT", "OUTPUT", "FINAL_NMOL", "COMPUTED"])
+            # 3-step serial dilution + stoichiometry mass calculation with strict custom output_regex
+            stock_mm = round(rng.uniform(5.0, 40.0), 2)       # mM
+            df1 = rng.choice([4, 5, 8, 10, 12])               # first dilution factor
+            df2 = rng.choice([2.5, 3, 5, 6, 8])               # second dilution factor
+            final_vol_ml = round(rng.uniform(12.0, 85.0), 1)  # mL of final working solution
+            mw = round(rng.uniform(240.0, 560.0), 2)          # g/mol
+            # final_conc (mM = umol/mL) = stock_mm / (df1 * df2)
+            # umoles = final_conc * final_vol_ml
+            # mass_ug = umoles * mw (since 1 umol * g/mol = 1 ug) -> mass_mg = mass_ug / 1000
+            mass_mg = round((stock_mm / (df1 * df2)) * final_vol_ml * mw / 1000.0, 3)
+            tag = rng.choice(["MASS_MG", "FINAL_MG", "SOLUTE_MG", "RESULT_MG"])
             prompt = (
-                f"A stock solution has concentration {conc_um} uM (micromolar) and total volume {vol_ml} mL. "
-                f"Calculate the total amount of solute in nanomoles (1 uM = 1 nmol/mL), rounded to 2 decimal places. "
-                f"Respond with the exact tag `{tag}=<number>` at the end of your reply."
+                f"A DMSO stock solution of a compound (MW = {mw} g/mol) has concentration {stock_mm} mM. "
+                f"You perform a 1:{df1} dilution followed by a 1:{df2} serial dilution to prepare {final_vol_ml} mL "
+                f"of final working assay solution. Compute the total mass of compound contained in that {final_vol_ml} mL "
+                f"working solution in milligrams (mg), rounded to 3 decimal places. "
+                f"End your response with the exact tag {tag}=<number> (no units after the number)."
             )
             rows.append(
                 normalize_row(
@@ -456,24 +496,29 @@ def build_instruction_following_rows(
                         "source": source,
                         "task_family": "if_custom_regex_numeric",
                         "prompt": prompt,
-                        "answer": f"{nmol:.2f}",
+                        "answer": f"{mass_mg:.3f}",
                         "answer_type": "float",
                         "output_regex": rf"{tag}\s*=\s*(-?\d+(?:\.\d+)?)",
-                        "match": {"rule": "abs_window", "abs_tol": 0.02},
+                        "match": {"rule": "abs_window", "abs_tol": 0.005},
                     }
                 )
             )
         elif kind == 2:
-            # Exact boolean conjunction over 4 quantitative laboratory thresholds
-            a, b, c, d = rng.randint(1, 100), rng.randint(1, 100), rng.randint(1, 100), rng.randint(1, 100)
-            ta, tb, tc, td = rng.randint(20, 80), rng.randint(20, 80), rng.randint(20, 80), rng.randint(20, 80)
-            cond = (a >= ta) and (b <= tb) and ((c > tc) or (d < td))
+            # 3-level nested boolean + arithmetic + XOR laboratory release gate (no backticks around true/false!)
+            a, b, c, d, e, f = (rng.randint(10, 95) for _ in range(6))
+            ta, tb, tcd, te, tf = rng.randint(25, 70), rng.randint(35, 80), rng.randint(75, 130), rng.randint(30, 75), rng.randint(50, 90)
+            cond_main = (a >= ta) and (b <= tb)
+            cond_xor = ((c + d) > tcd) != (e < te)
+            cond_veto = not (f > tf and (a - b) < 0)
+            cond = cond_main and cond_xor and cond_veto
             prompt = (
-                f"Evaluate whether the following batch passes QC:\n"
-                f"  Metric A = {a} (require >= {ta})\n"
-                f"  Metric B = {b} (require <= {tb})\n"
-                f"  Backup check: EITHER Metric C = {c} > {tc} OR Metric D = {d} < {td}\n"
-                f"Answer strictly `true` or `false`. {fmt_instr}"
+                f"Evaluate whether the GMP lot passes release QC:\n"
+                f"  Values: A={a}, B={b}, C={c}, D={d}, E={e}, F={f}\n"
+                f"  Rule 1 (core): A >= {ta} AND B <= {tb}\n"
+                f"  Rule 2 (exclusive backup): EXACTLY ONE of (C + D > {tcd}) or (E < {te}) holds (XOR)\n"
+                f"  Rule 3 (no veto): It is NOT the case that (F > {tf} AND A - B < 0)\n"
+                f"The lot passes iff Rules 1, 2, and 3 ALL hold. "
+                f"Output strictly true or false (lowercase, no backticks or punctuation). {fmt_instr}"
             )
             rows.append(
                 normalize_row(
@@ -490,23 +535,31 @@ def build_instruction_following_rows(
                 )
             )
         elif kind == 3:
-            # Exact integer count of rows matching strict string/numeric rules
-            n_rows = rng.randint(6, 10)
+            # 20-row deduplicated batch audit: 4 rules + count UNIQUE qualifying batch IDs
+            n_rows = 20
+            prefixes = ["AL", "BX", "CR", "DN", "EK"]
+            keep_pfxs = sorted(rng.sample(prefixes, 2))
+            lo, hi = rng.randint(40, 58), rng.randint(76, 94)
+            codes_pool = [f"{rng.choice(prefixes)}-{rng.randint(100, 125)}" for _ in range(14)]
             records = []
-            target_prefix = rng.choice(["AL", "BX", "CR", "DN"])
-            min_score = rng.randint(50, 80)
-            hits = 0
+            qual_ids: set[str] = set()
             for j in range(n_rows):
-                pfx = rng.choice(["AL", "BX", "CR", "DN"])
-                code = f"{pfx}-{rng.randint(100, 999)}"
-                score = rng.randint(20, 99)
-                flag = rng.choice(["PASS", "HOLD", "FAIL"])
-                if pfx == target_prefix and score >= min_score and flag == "PASS":
-                    hits += 1
-                records.append(f"{j + 1}. id={code}, score={score}, status={flag}")
+                code = rng.choice(codes_pool)
+                pfx = code.split("-")[0]
+                score = rng.randint(25, 99)
+                flag = rng.choice(["PASS", "PASS", "HOLD", "FAIL"])
+                batch_num = int(code.split("-")[1])
+                if pfx in keep_pfxs and lo <= score <= hi and flag == "PASS" and batch_num % 2 == 1:
+                    qual_ids.add(code)
+                records.append(f"{j + 1:02d}. id={code}, score={score}, status={flag}")
             prompt = (
-                f"Count how many entries below satisfy ALL three rules: (1) id starts with '{target_prefix}', "
-                f"(2) score >= {min_score}, and (3) status == PASS. Give an exact integer.\n\n"
+                f"Audit the 20 log rows below and count how many DISTINCT (unique) batch IDs have at least one row "
+                f"satisfying ALL 4 rules:\n"
+                f"  1. id prefix is in {{{keep_pfxs[0]}, {keep_pfxs[1]}}}\n"
+                f"  2. the numeric suffix of id is ODD\n"
+                f"  3. {lo} <= score <= {hi}\n"
+                f"  4. status == PASS\n"
+                f"Give an exact integer count of unique qualifying batch IDs.\n\n"
                 + "\n".join(records)
                 + f"\n\n{fmt_instr}"
             )
@@ -517,7 +570,7 @@ def build_instruction_following_rows(
                         "source": source,
                         "task_family": "if_structured_counting",
                         "prompt": prompt,
-                        "answer": str(hits),
+                        "answer": str(len(qual_ids)),
                         "answer_type": "float",
                         "answer_format": fmt_id,
                         "match": {"rule": "exact"},
@@ -525,24 +578,34 @@ def build_instruction_following_rows(
                 )
             )
         else:
-            # Multi-step weighted score ranking (exact top ID)
-            items = [f"ITEM_{k + 1}" for k in range(5)]
-            w1, w2 = rng.choice([(2, 1), (3, 2), (1, 3), (4, 1)])
-            scores = {}
+            # 12-item constrained piecewise bonus/penalty ranking with disqualification gate
+            items = [f"ITEM_{k + 1:02d}" for k in range(12)]
+            w1, w2 = rng.choice([(3, 2), (4, 3), (5, 2), (2, 3)])
+            bonus = rng.choice([7, 9, 11])
+            pen = rng.choice([6, 8, 10])
+            min_z = rng.randint(12, 22)
+            scores: dict[str, int] = {}
             lines = []
-            for it in items:
-                x, y = rng.randint(1, 30), rng.randint(1, 30)
-                val = w1 * x - w2 * y
-                # Ensure unique maximum
-                while val in scores.values():
-                    x += 1
-                    val = w1 * x - w2 * y
-                scores[it] = val
-                lines.append(f"- {it}: x={x}, y={y}")
+            for idx_it, it in enumerate(items):
+                x, y = rng.randint(5, 35), rng.randint(5, 30)
+                z = rng.randint(min_z + 1, 35) if idx_it < 8 else rng.randint(2, min_z - 1)
+                flag = rng.choice([True, False])
+                val = w1 * x - w2 * y + (bonus if flag else -pen)
+                if z >= min_z:
+                    while val in scores.values():
+                        x += 1
+                        val = w1 * x - w2 * y + (bonus if flag else -pen)
+                    scores[it] = val
+                lines.append(f"- {it}: x={x}, y={y}, z={z}, bonus_flag={str(flag).lower()}")
+            rng.shuffle(lines)
             winner = max(scores, key=lambda k: scores[k])
             prompt = (
-                f"Compute score = {w1}*x - {w2}*y for each item below and return ONLY the item ID with the "
-                f"strictly highest score.\n\n" + "\n".join(lines) + f"\n\n{fmt_instr}"
+                f"Evaluate the 12 items below. First DISQUALIFY any item with z < {min_z}. "
+                f"For each remaining item, compute:\n"
+                f"  score = {w1}*x - {w2}*y + ({bonus} if bonus_flag == true else -{pen})\n"
+                f"Return ONLY the qualifying item ID with the strictly highest score.\n\n"
+                + "\n".join(lines)
+                + f"\n\n{fmt_instr}"
             )
             rows.append(
                 normalize_row(
@@ -577,11 +640,14 @@ def verify_all_rows_in_env(rows: list[dict[str, Any]], label: str) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Build unified Halo training candidate pool and eval splits.")
     parser.add_argument("--dd-dir", type=Path, default=Path("data/drug_discovery"))
+    parser.add_argument("--dd-train-file", type=str, default="dd_train_stageA.jsonl")
+    parser.add_argument("--dd-eval-file", type=str, default="dd_eval_verified.jsonl")
+    parser.add_argument("--dd-fresh-file", type=str, default="dd_fresh_verified.jsonl")
     parser.add_argument("--out-dir", type=Path, default=Path("data/unified"))
-    parser.add_argument("--litmus-train-count", type=int, default=3500)
+    parser.add_argument("--litmus-train-count", type=int, default=7000)
     parser.add_argument("--litmus-eval-count", type=int, default=150)
-    parser.add_argument("--stem-train-count", type=int, default=1500)
-    parser.add_argument("--if-train-count", type=int, default=800)
+    parser.add_argument("--stem-train-count", type=int, default=2500)
+    parser.add_argument("--if-train-count", type=int, default=1000)
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
@@ -592,18 +658,18 @@ def main() -> None:
         seed=args.seed,
     )
 
-    # 2. Drug Discovery (already scaffold-split & Nebius Stage A / C processed)
+    # 2. Drug Discovery (already scaffold-split & Stage A / C processed)
     dd_train = [
         normalize_row({**r, "source": "drug_discovery_smdd" if r["task_family"].startswith("smdd_") else "drug_discovery_ddb"})
-        for r in load_jsonl(args.dd_dir / "dd_train_stageA.jsonl")
+        for r in load_jsonl(args.dd_dir / args.dd_train_file)
     ]
     dd_eval = [
         normalize_row({**r, "source": "drug_discovery_smdd" if r["task_family"].startswith("smdd_") else "drug_discovery_ddb"})
-        for r in load_jsonl(args.dd_dir / "dd_eval_verified.jsonl")
+        for r in load_jsonl(args.dd_dir / args.dd_eval_file)
     ]
     dd_fresh = [
         normalize_row({**r, "source": "drug_discovery_smdd" if r["task_family"].startswith("smdd_") else "drug_discovery_ddb"})
-        for r in load_jsonl(args.dd_dir / "dd_fresh_verified.jsonl")
+        for r in load_jsonl(args.dd_dir / args.dd_fresh_file)
     ]
 
     # 3. WebInstruct-verified STEM/Bio/Math + General Check Math & GK
@@ -622,7 +688,7 @@ def main() -> None:
         "ddb_molecular_biology",
         "smdd_type2_interaction_points_3d",
     )
-    gc_tool_raw = generate_tasks(load_molecule_pool(None), count=50, seed=args.seed + 9002, families=gc_tool_families)
+    gc_tool_raw = generate_tasks(load_molecule_pool(None), count=50, seed=args.seed + 9002, families=gc_tool_families, split_tag="GC")
     gc_tool = [normalize_row({**r, "id": f"gc_tool_{i:03d}", "source": "general_check_tool"}) for i, r in enumerate(gc_tool_raw)]
 
     # Assemble outputs

@@ -104,8 +104,8 @@ def grade_predicate_f1(
     return float(f1 >= min_f1) if min_f1 is not None else f1
 
 
-def parse_interaction_points(text: str) -> list[tuple[float, float, float, str]]:
-    """Extract ``(x, y, z, type)`` points from JSON list or ``x,y,z,type`` CSV lines (last 3 valid matches)."""
+def parse_interaction_points(text: str, *, max_points: int = 3) -> list[tuple[float, float, float, str]]:
+    """Extract ``(x, y, z, type)`` points from JSON list or ``x,y,z,type`` CSV lines (last ``max_points`` matches)."""
     stripped = text.strip()
     try:
         parsed = json.loads(stripped)
@@ -117,7 +117,7 @@ def parse_interaction_points(text: str) -> list[tuple[float, float, float, str]]
                     if ptype in INTERACTION_TYPES:
                         points.append((float(item["x"]), float(item["y"]), float(item["z"]), ptype))
             if points:
-                return points[-3:]
+                return points[-max_points:]
     except (ValueError, TypeError):
         pass
 
@@ -126,7 +126,7 @@ def parse_interaction_points(text: str) -> list[tuple[float, float, float, str]]
         ptype = raw_type.strip().lower()
         if ptype in INTERACTION_TYPES:
             matches.append((float(x), float(y), float(z), ptype))
-    return matches[-3:]
+    return matches[-max_points:]
 
 
 def grade_interaction_points_3d(
@@ -139,7 +139,7 @@ def grade_interaction_points_3d(
     ``{"x", "y", "z", "type"}``). Returns fraction of expected points matched in both type and Euclidean distance."""
     if not expected_points:
         return 0.0
-    predicted = parse_interaction_points(response)
+    predicted = parse_interaction_points(response, max_points=len(expected_points))
     if not predicted:
         return 0.0
 
