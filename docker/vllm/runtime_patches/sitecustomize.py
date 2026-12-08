@@ -22,6 +22,7 @@ _RUNTIME_PATCHES = {
         "halo_runtime_online_quant_reload",
     ),
     "vllm.model_executor.layers.quantization.online.fp8": ("halo_runtime_online_fp8_batched",),
+    "vllm.distributed.weight_transfer.nccl_engine": ("halo_runtime_delta_sync",),
 }
 
 

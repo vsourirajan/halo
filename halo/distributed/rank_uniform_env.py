@@ -21,6 +21,8 @@ from halo.env import (
     fs_probe_timeout,
     nccl_timeout,
     store_timeout,
+    weight_sync_delta,
+    weight_sync_delta_full_every,
     weight_sync_dense_gather_mb,
     weight_sync_gather_ahead,
 )
@@ -58,6 +60,8 @@ def rank_uniform_settings() -> dict[str, object]:
         "HALO_FP32_MATMUL_PRECISION": resolved_float32_matmul_precision(),
         "HALO_WEIGHT_SYNC_GATHER_AHEAD": weight_sync_gather_ahead(),
         "HALO_WEIGHT_SYNC_DENSE_GATHER_MB": weight_sync_dense_gather_mb(),
+        "HALO_WEIGHT_SYNC_DELTA": weight_sync_delta(),
+        "HALO_WEIGHT_SYNC_DELTA_FULL_EVERY": weight_sync_delta_full_every(),
         "HALO_WEIGHT_SYNC_PARITY_PROBE": resolve_parity_probe_mode(),
     }
 
@@ -85,6 +89,7 @@ def agree_rank_uniform_env() -> None:
         "HALO_FP32_MATMUL_PRECISION whether a rank's fp32 matmuls round through TF32, "
         "HALO_WEIGHT_SYNC_GATHER_AHEAD the order in which the RL weight sync issues its expert gathers, "
         "HALO_WEIGHT_SYNC_DENSE_GATHER_MB how many dense parameters each of its all-gathers carries, "
+        "HALO_WEIGHT_SYNC_DELTA and HALO_WEIGHT_SYNC_DELTA_FULL_EVERY whether a rank masks its shards for a push, "
         "HALO_WEIGHT_SYNC_PARITY_PROBE whether a rank runs the first push's probe forward, and the rest are wire "
         "parameters shared by both ends of the all-to-all.",
     )

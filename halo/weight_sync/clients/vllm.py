@@ -28,6 +28,7 @@ from halo.weight_sync.clients.base import (
     unservable_bailing_model_types,
 )
 from halo.weight_sync.clients.server_calls import AsyncCall, announced_wait
+from halo.weight_sync.delta import DELTA_SYNC_PATCH
 from halo.weight_sync.staging import PackedChunkStager, StagedChunk
 from halo.weight_sync.transport.bounded_waits import CHUNK_SYNC_TIMEOUT_S
 from halo.weight_sync.transport.packed_broadcast import PACKED_BUFFER_BYTES, PACKED_NUM_BUFFERS, broadcast_packed
@@ -145,6 +146,12 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
         "a model that is part old weights and part new, with any layer that straddled the last chunk "
         "boundary materialized from UNINITIALIZED storage by the layerwise reload"
     )
+    MISSING_PATCH_EFFECTS = {
+        DELTA_SYNC_PATCH: (
+            "without it a delta push (HALO_WEIGHT_SYNC_DELTA) reaches the stock loader as unknown names. Mount Halo's "
+            "runtime vLLM patches first on PYTHONPATH."
+        ),
+    }
     LAUNCH_FACTS = {
         "tensor_parallel_size": ("parallel_config", "tensor_parallel_size"),
         "data_parallel_size": ("parallel_config", "data_parallel_size"),

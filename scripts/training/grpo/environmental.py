@@ -72,6 +72,7 @@ from halo.entrypoints.script import (
     verify_backend_on_rank0,
     with_distributed_teardown,
 )
+from halo.env import weight_sync_delta
 from halo.environments.episodes.episode_keys import ANSWER_KEY
 from halo.environments.episodes.reasoning_effort import (
     bind_episode_effort,
@@ -119,6 +120,7 @@ from halo.trainers.grpo.rollout.engine_preflight import (
     verify_turn_deadline,
 )
 from halo.trainers.grpo.rollout.weight_push import pushes_base, reject_unsyncable_config
+from halo.weight_sync.delta import DELTA_SYNC_PATCH
 from halo.weight_sync.registry import resolve_weight_sync_client
 
 logger = logging.getLogger(__name__)
@@ -225,7 +227,8 @@ def server_requirements(async_config: AsyncRolloutConfig, environment, model) ->
         candidate_logprobs=async_config.score_centering_top_k or 0,
         pushes_base=pushes_base(model, adapter_sync=async_config.rollout_adapter_sync),
         model_types=config_model_types(model.config),
-        patches=frozenset(required_patches[t] for t in config_model_types(model.config) if t in required_patches),
+        patches=frozenset(required_patches[t] for t in config_model_types(model.config) if t in required_patches)
+        | ({DELTA_SYNC_PATCH} if weight_sync_delta() else frozenset()),
         llama_4_scale_start=llama_4_query_scale_start(model.config),
     )
 

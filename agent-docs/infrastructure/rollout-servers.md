@@ -127,6 +127,15 @@ vLLM quantized at load ([online rollouts](#fp8-rollouts)) keeps vLLM's own reloa
 per-channel FP8 expert bank requantizes in two batched calls rather than two per expert. A patch
 whose vLLM source moved upstream logs a warning and leaves the stock code.
 
+`HALO_WEIGHT_SYNC_DELTA=1` (vLLM, bf16 rollouts, no LoRA) sends a push after the first as bit flips. Each rank keeps
+its parameter shards as last pushed and XORs them into the live shards for the gather, so every hub tensor arrives on
+the forwarding rank as its XOR mask; the shards are restored after. Only a tensor with a flipped bit goes out, as
+its int32 flat indices and flipped bits. The runtime patch `halo_runtime_delta_sync` skips the layerwise reload for
+such an update and XORs the bits into the parameters the model's own loader writes. A loader write that is not a
+same-dtype copy of the pushed tensor is refused. The first push, every `HALO_WEIGHT_SYNC_DELTA_FULL_EVERY`-th and the
+first after a client reconnect go full, and a server takes no delta before a full update. Each rank holds one more
+copy of its shards, and the startup preflight refuses a server that lacks the patch.
+
 The sync's expert gather delivers each layer to the forwarding rank alone, over the EP group's ring
 (`gather_cat_to_rank`: SUM-reduced byte windows, bit exact, one window on every other rank), so no other rank
 assembles a layer. A ring reduce moves about as many bytes per link as an all-gather; the gain is the absent assembly

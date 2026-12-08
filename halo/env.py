@@ -128,6 +128,16 @@ def weight_sync_dense_gather_mb() -> int:
     return env_non_negative_int("HALO_WEIGHT_SYNC_DENSE_GATHER_MB", 256)
 
 
+def weight_sync_delta() -> bool:
+    """Whether the RL weight sync pushes XOR deltas into vLLM after a full push."""
+    return env_flag("HALO_WEIGHT_SYNC_DELTA")
+
+
+def weight_sync_delta_full_every() -> int:
+    """Under delta sync, every how many pushes one goes full; ``0`` is only the first."""
+    return env_non_negative_int("HALO_WEIGHT_SYNC_DELTA_FULL_EVERY", 0)
+
+
 def uses_prefetch_submit_first() -> bool:
     """Whether a prefetching environmental-GRPO step submits its round before it waits on the oldest one."""
     return env_flag("HALO_PREFETCH_SUBMIT_FIRST", True)
