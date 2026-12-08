@@ -399,7 +399,8 @@ class RolloutWeightPrecisionArguments:
             "written by the block-FP8 export tool with the triton MoE backend (vLLM --moe-backend triton, SGLang "
             "--moe-runner-backend triton). Admitted only for a family whose spec validates it, refused at startup "
             "with the reason otherwise; SGLang needs SGLANG_ENABLE_JIT_DEEPGEMM=0; refused beside adapter sync and "
-            "QLoRA. See agent-docs/infrastructure/rollout-servers.md#fp8-rollouts."
+            "QLoRA. online pushes bf16 into a vLLM server quantized at load (--quantization fp8_per_channel, ...). "
+            "See agent-docs/infrastructure/rollout-servers.md#fp8-rollouts."
         },
     )
 

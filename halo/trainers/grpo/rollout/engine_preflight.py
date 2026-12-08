@@ -30,6 +30,12 @@ from halo.weight_sync.registry import resolve_weight_sync_client
 
 logger = logging.getLogger(__name__)
 
+# vLLM's names for a bf16 checkpoint quantized at load; mxfp4/mxfp8 also name checkpoint formats, so they are left out.
+ONLINE_QUANTIZATIONS = frozenset(
+    {"fp8_per_tensor", "fp8_per_channel", "fp8_per_block", "int8_per_channel_weight_only", "online"}
+)
+ONLINE_RELOAD_PATCH = "halo_runtime_online_quant_reload"
+
 # Retries a refused connection or a 5xx, never a read past its timeout: every rank waits on rank 0's probes.
 _PROBE_RETRY = Retry(
     total=3,
@@ -112,11 +118,31 @@ def _no_tool_parser(client_cls: type[WeightSyncClientBase]) -> str:
     )
 
 
+def _online_quantization_refusals(flags: ServerFlags) -> list[str]:
+    """``online`` pushes bf16 into a vLLM server that quantized the bf16 checkpoint at load and requantizes each layer
+    as it lands, which needs the runtime reload patch."""
+    refusals = []
+    if flags.quantization not in ONLINE_QUANTIZATIONS:
+        refusals.append(
+            f"rollout_weight_precision is online and the server serves {flags.quantization or 'bf16'}, so the pushed "
+            f"bf16 tensors would not be requantized. Launch vLLM on the bf16 checkpoint with --quantization one of "
+            f"{sorted(ONLINE_QUANTIZATIONS)}."
+        )
+    if ONLINE_RELOAD_PATCH not in flags.patches:
+        refusals.append(
+            f"rollout_weight_precision is online and the server lacks the {ONLINE_RELOAD_PATCH} patch, so its "
+            f"online-quantized MoE layers never reload. Mount Halo's runtime vLLM patches first on PYTHONPATH."
+        )
+    return refusals
+
+
 def _quantization_refusals(flags: ServerFlags, needs: ServerRequirements) -> list[str]:
     """The server's weight format against the run's ``rollout_weight_precision``; an unreported format passes a bf16
     run and refuses an fp8 one. Only the quantization method is read: the block size and activation scheme come from
     the served checkpoint's config, which the block-FP8 export tool writes and the first-push parity probe holds to
     account."""
+    if needs.weight_precision == "online":
+        return _online_quantization_refusals(flags)
     if needs.weight_precision == "fp8_block":
         if flags.quantization == "fp8":
             return []
@@ -136,7 +162,8 @@ def _quantization_refusals(flags: ServerFlags, needs: ServerRequirements) -> lis
         return [
             f"its weights are quantized ({flags.quantization}), while every push writes bf16 checkpoint-layout "
             f"tensors in place, which a quantized loader stores transformed, so each update would land wrong behind a "
-            f"200. Serve the bf16 checkpoint, or set rollout_weight_precision: fp8_block with a block-FP8 checkpoint."
+            f"200. Serve the bf16 checkpoint, or set rollout_weight_precision: fp8_block with a block-FP8 checkpoint, "
+            f"or online with a vLLM online scheme."
         ]
     return []
 

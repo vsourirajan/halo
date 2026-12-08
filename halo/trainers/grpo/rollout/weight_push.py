@@ -294,8 +294,14 @@ def pushes_base(model: torch.nn.Module, *, adapter_sync: bool) -> bool:
 
 
 def _reject_unquantizable_rollout(config, backend: str, precision: RolloutWeightPrecision) -> None:
-    """Refuses ``rollout_weight_precision: fp8_block`` on a family no GPU row has validated it for."""
-    if precision == "bf16":
+    """Refuses ``rollout_weight_precision: fp8_block`` on a family no GPU row has validated it for, and ``online`` off
+    vLLM, the one engine whose reload requantizes a pushed bf16 layer."""
+    if precision == "online" and backend != "vllm":
+        raise ValueError(
+            f"rollout_weight_precision='online' with rollout_backend={backend!r} is refused: only vLLM requantizes "
+            f"pushed bf16 weights into a layer it quantized at load. Set rollout_weight_precision: bf16."
+        )
+    if precision != "fp8_block":
         return
     if (reason := fp8_rollout_refusal(config)) is not None:
         raise ValueError(

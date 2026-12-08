@@ -21,9 +21,13 @@ logger = logging.getLogger(__name__)
 
 # Mean absolute log-prob gap per position. The floor on identical weights reaches 0.65 on Laguna; a load that drops or
 # scrambles a tensor reads in nats. Block-FP8 weights widen the mean gap by 1.5x (0.064 against 0.042 nats on prompts
-# on Qwen3.5-35B-A3B), and the bound grows with it.
+# on Qwen3.5-35B-A3B), and the bound grows with it; online FP8 takes the same bound.
 _FP8_BLOCK_GAP_GROWTH = 1.5
-PARITY_MAX_MEAN_GAP_NATS: dict[RolloutWeightPrecision, float] = {"bf16": 1.0, "fp8_block": 1.0 * _FP8_BLOCK_GAP_GROWTH}
+PARITY_MAX_MEAN_GAP_NATS: dict[RolloutWeightPrecision, float] = {
+    "bf16": 1.0,
+    "fp8_block": 1.0 * _FP8_BLOCK_GAP_GROWTH,
+    "online": 1.0 * _FP8_BLOCK_GAP_GROWTH,
+}
 
 
 def _scoring_client(client):

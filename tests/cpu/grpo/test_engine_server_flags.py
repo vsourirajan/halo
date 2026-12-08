@@ -12,7 +12,12 @@ import pytest
 from huggingface_hub import constants
 
 from halo.models.moe.family_specs import QWEN4_EXP
-from halo.trainers.grpo.rollout.engine_preflight import ServerRequirements, verify_group_servers, verify_server_flags
+from halo.trainers.grpo.rollout.engine_preflight import (
+    ONLINE_RELOAD_PATCH,
+    ServerRequirements,
+    verify_group_servers,
+    verify_server_flags,
+)
 from halo.weight_sync.clients.base import ServerFlags
 from halo.weight_sync.clients.sglang import SGLangWeightSyncClient
 from halo.weight_sync.clients.vllm import _IDENTITY_KEY, VLLMWeightSyncClient
@@ -296,6 +301,27 @@ def test_an_fp8_run_accepts_an_fp8_server_and_refuses_every_other_format(engine,
         server.quantization = served
         with pytest.raises(ValueError, match=wording):
             _verify(server, client_cls, is_moe=True, weight_precision="fp8_block")
+
+
+def test_an_online_run_needs_a_vllm_online_scheme_and_the_reload_patch():
+    """A quantized checkpoint reports its own method, so ``fp8`` is refused; the patch is what makes MoE reload."""
+    server = FakeVLLMServer()
+    try:
+        server.quantization = "fp8_per_channel"
+        server.identity += f",{ONLINE_RELOAD_PATCH}"
+        _verify(server, VLLMWeightSyncClient, is_moe=True, weight_precision="online")
+        with pytest.raises(ValueError, match=r"weights are quantized \(fp8_per_channel\)"):
+            _verify(server, VLLMWeightSyncClient, is_moe=True)
+        for served in ("fp8", ""):
+            server.quantization = served
+            with pytest.raises(ValueError, match="would not be requantized"):
+                _verify(server, VLLMWeightSyncClient, is_moe=True, weight_precision="online")
+        server.quantization = "fp8_per_tensor"
+        server.identity = server.identity.removesuffix(f",{ONLINE_RELOAD_PATCH}")
+        with pytest.raises(ValueError, match=ONLINE_RELOAD_PATCH):
+            _verify(server, VLLMWeightSyncClient, is_moe=True, weight_precision="online")
+    finally:
+        server.close()
 
 
 def _sglang_on(model_path: str) -> FakeSGLangServer:

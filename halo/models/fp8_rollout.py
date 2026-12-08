@@ -22,7 +22,7 @@ from halo.models.moe.family_specs import (
 )
 from halo.models.mtp.spec import ROOT_HEAD_ATTR
 
-RolloutWeightPrecision = Literal["bf16", "fp8_block"]
+RolloutWeightPrecision = Literal["bf16", "fp8_block", "online"]
 
 _FUSED_BANKS = ("gate_up_proj", "down_proj")
 # Elements one batched quantization call works on, about 1 GiB of its fp32 copy.

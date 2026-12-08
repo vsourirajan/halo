@@ -17,7 +17,11 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 _RUNTIME_PATCHES = {
     "vllm.model_executor.layers.fused_moe.routed_experts": ("halo_runtime_whole_bank_load",),
     "vllm.model_executor.models.utils": ("halo_runtime_tie_scan_memo",),
-    "vllm.model_executor.model_loader.reload.layerwise": ("halo_runtime_layerwise_in_place",),
+    "vllm.model_executor.model_loader.reload.layerwise": (
+        "halo_runtime_layerwise_in_place",
+        "halo_runtime_online_quant_reload",
+    ),
+    "vllm.model_executor.layers.quantization.online.fp8": ("halo_runtime_online_fp8_batched",),
 }
 
 

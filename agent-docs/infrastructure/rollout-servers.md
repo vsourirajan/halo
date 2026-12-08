@@ -113,15 +113,18 @@ one more chunk's snapshots on the forwarding GPU. A failure of that send fails t
 close, unreplayable as any chunk after the first is. `0` sends every chunk in line.
 
 The engine's own loading paces each chunk once the transfer keeps up: vLLM posts the receive of the next packed
-buffer only after `load_weights` returns on the last one. Three runtime patches (`docker/vllm/runtime_patches/`) cut
+buffer only after `load_weights` returns on the last one. Runtime patches (`docker/vllm/runtime_patches/`) cut
 that time on the prebuilt image, which needs no rebuild: mount the directory and put it first on `PYTHONPATH`, as
 `docker-compose.vllm.yml` does (`/opt/halo_runtime_patches:/opt/vllm_patches:/opt/nccl_compat`); its
-`sitecustomize` runs the image's own first. A fused `[E, N, K]` expert bank whose experts are all local and
-unquantized loads in one call of its weight loader, not one per expert, through the loader's 3-D path, which narrows
+`sitecustomize` runs the image's own first. A fused `[E, N, K]` expert bank whose experts are all local and held in
+full precision (unquantized, or quantized only after the load) loads in one call of its weight loader, not one per
+expert, through the loader's 3-D path, which narrows
 each TP rank's slice as the per-expert load does. The tied-embedding scan every update's `AutoWeightsLoader` repeats
 is memoized per model. Every layer with no quantization pass after loading (an unquantized linear, a norm) loads in
 place on its live storage, where layerwise reload would move it to the meta device, buffer its loads, replay them
-into fresh storage and copy that back (`HALO_VLLM_LAYERWISE_IN_PLACE=0` on the server restores that path). A patch
+into fresh storage and copy that back (`HALO_VLLM_LAYERWISE_IN_PLACE=0` on the server restores that path). A layer
+vLLM quantized at load ([online rollouts](#fp8-rollouts)) keeps vLLM's own reload, which requantizes it, and a
+per-channel FP8 expert bank requantizes in two batched calls rather than two per expert. A patch
 whose vLLM source moved upstream logs a warning and leaves the stock code.
 
 The sync's expert gather delivers each layer to the forwarding rank alone, over the EP group's ring
@@ -404,6 +407,13 @@ The validated family is Qwen3.5 MoE, the one a GPU row covered (Qwen3.6 ships un
 `MoEFamilySpec.fp8_rollout_refusal`), under the model types its spec names, so a composite that wraps its text tower
 in other towers is refused too. Every other family, dense ones included, is refused at startup with its reason, as
 are adapter sync and QLoRA.
+
+`rollout_weight_precision: online` keeps the push bf16 and lets vLLM quantize: launch it on the bf16 checkpoint with an
+online scheme, e.g. experts only with `--quantization online --quantization-config '{"moe":"fp8_per_channel"}'`, and the
+runtime patches mounted, which requantize each pushed layer. Any family may serve it, vLLM only. On Gemma 4 26B-A4B
+(one TP4 server, MATH, 512 tokens) experts-only FP8 decodes 11% faster at a per-token KL to bf16 of 0.0006, and the
+step runs 4.7% faster; leave headroom (`--gpu-memory-utilization 0.75`), as a reload buffers the bf16 layer it
+requantizes.
 
 Serve a checkpoint written by the same plan:
 
