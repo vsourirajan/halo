@@ -125,7 +125,9 @@ place on its live storage, where layerwise reload would move it to the meta devi
 into fresh storage and copy that back (`HALO_VLLM_LAYERWISE_IN_PLACE=0` on the server restores that path). A layer
 vLLM quantized at load ([online rollouts](#fp8-rollouts)) keeps vLLM's own reload, which requantizes it, and a
 per-channel FP8 expert bank requantizes in two batched calls rather than two per expert. A patch
-whose vLLM source moved upstream logs a warning and leaves the stock code.
+whose vLLM source moved upstream logs a warning and leaves the stock code. On the generation side, the sampled token's
+log-prob and rank come from one pass over each row's logits split across the GPU, rather than vLLM's three passes on
+one program per row (`HALO_VLLM_SPLIT_LOGPROBS=0` restores them).
 
 `HALO_WEIGHT_SYNC_DELTA=1` (vLLM, bf16 rollouts, no LoRA) sends a push after the first as bit flips. Each rank keeps
 its parameter shards as last pushed and XORs them into the live shards for the gather, so every hub tensor arrives on

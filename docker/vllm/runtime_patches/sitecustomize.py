@@ -23,6 +23,7 @@ _RUNTIME_PATCHES = {
     ),
     "vllm.model_executor.layers.quantization.online.fp8": ("halo_runtime_online_fp8_batched",),
     "vllm.distributed.weight_transfer.nccl_engine": ("halo_runtime_delta_sync",),
+    "vllm.v1.worker.gpu.sample.logprob": ("halo_runtime_split_logprobs",),
 }
 
 
