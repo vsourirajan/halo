@@ -355,7 +355,8 @@ def test_stopping_joins_the_worker_and_drops_what_no_step_consumes(prefetching):
 
 def test_a_delivery_to_a_full_output_queue_raises_instead_of_waiting_and_the_worker_still_stops(prefetching, caplog):
     """Waiting for a slot on the worker's event loop would freeze every other round's collection."""
-    prefetching._prefetch_queue.put((1, ["rollout:unconsumed"]))
+    while not prefetching._prefetch_queue.full():
+        prefetching._prefetch_queue.put((1, ["rollout:unconsumed"]))
     prefetching._start_prefetch_thread()
     thread = prefetching._prefetch_thread
     with caplog.at_level(logging.WARNING, logger=async_rollouts.__name__):

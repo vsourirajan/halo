@@ -56,6 +56,7 @@ def _round(events: list[str], *, row_error: bool = False, wedged_prefetch: bool 
     host._tokenize_step_rows, host._get_per_token_logps_and_entropies = tokenize_rows, recompute_forward
     host._prefetch_enabled = wedged_prefetch
     if wedged_prefetch:
+        host._prefetch_submits_first = False
         host._prefetch_pending = deque([(["task", "task"], [None, None])])
         host._try_get_prefetched_results = lambda: None
 
