@@ -7,7 +7,6 @@ import logging
 import math
 from collections import deque
 from collections.abc import Iterable, Iterator
-from contextlib import nullcontext
 from functools import partial
 from typing import Protocol
 
@@ -48,7 +47,7 @@ from halo.runtime.consensus import DeferredRankFailure, barrier_on_exit
 from halo.runtime.dtensor import materialize_dtensor
 from halo.runtime.ranks import is_global_main_process
 from halo.weight_sync.chunking import WEIGHT_SYNC_CHUNK_BYTES
-from halo.weight_sync.delta import agree_delta_push, build_delta_entry, xor_masked_shards
+from halo.weight_sync.delta import build_delta_entry, delta_push
 from halo.weight_sync.registry import resolve_weight_sync_client
 
 logger = logging.getLogger(__name__)
@@ -399,28 +398,25 @@ def _reject_balancing_state(model: torch.nn.Module) -> None:
         )
 
 
-def _reject_delta_push(model: torch.nn.Module, backend: str, precision: RolloutWeightPrecision, config) -> None:
-    """A delta push XORs raw shard bits, so each pushed tensor must be parameter bits moved, never computed."""
+def _reject_delta_push(
+    model: torch.nn.Module, backend: str, precision: RolloutWeightPrecision, ep_layers, config
+) -> None:
+    """A delta push sends bf16 parameter bits into vLLM unchanged, so nothing pushed may be computed or cast."""
     if not weight_sync_delta():
         return
-    reasons = [
-        reason
-        for reason, present in (
-            (f"rollout_backend={backend!r}, where only vLLM's runtime patch applies one", backend != "vllm"),
-            (f"rollout_weight_precision={precision!r}, which quantizes the pushed weights", precision != "bf16"),
-            (
-                "LoRA adapters, which fold into the pushed weights",
-                any("lora_" in n for n, _ in model.named_parameters()),
-            ),
-            (
-                "engine-loaded buffers, which push beside the parameters",
-                any(_engine_loaded_buffer_attrs(layer, config) for _, layer in named_ep_layers(model)),
-            ),
-        )
-        if present
-    ]
+    reasons = []
+    if backend != "vllm":
+        reasons.append(f"rollout_backend {backend!r}")
+    if precision != "bf16":
+        reasons.append(f"rollout_weight_precision {precision!r}")
+    if is_peft_model(model) or any(layer.has_expert_lora for layer in ep_layers.values()):
+        reasons.append("LoRA adapters")
+    if any(param.dtype != torch.bfloat16 for param in model.parameters()):
+        reasons.append("non-bf16 parameters")
+    if any(_engine_loaded_buffer_attrs(layer, config) for layer in ep_layers.values()):
+        reasons.append("engine-loaded buffers")
     if reasons:
-        raise ValueError(f"HALO_WEIGHT_SYNC_DELTA cannot push {'; '.join(reasons)}. Unset it for this run.")
+        raise ValueError(f"HALO_WEIGHT_SYNC_DELTA cannot push {', '.join(reasons)}. Unset it for this run.")
 
 
 def reject_unsyncable_model(
@@ -433,7 +429,7 @@ def reject_unsyncable_model(
     _reject_engine_fit(model, backend, ep_layers, adapter_sync=adapter_sync)
     config = getattr(unwrap_framework_wrappers(model), "config", None)
     _reject_unquantizable_rollout(config, backend, precision)
-    _reject_delta_push(model, backend, precision, config)
+    _reject_delta_push(model, backend, precision, ep_layers, config)
     _reject_balancing_state(model)
 
 
@@ -575,6 +571,9 @@ def _send_ep_expert_weights(
             del param_data  # the loop's last binding would hold one tensor through the next gather
         # Released before the next layer's gather finishes, so only the issued-ahead assemblies are alive beside it.
         del gathered
+    if stream is not None:
+        # A rank that forwards nothing never waits on the side stream, whose last sends still read the shards.
+        torch.cuda.current_stream().wait_stream(stream)
 
 
 def _send_engine_loaded_buffers(ep_layers: dict[str, EPMoELayerBase], forwarder: _HubForwarder | None, config) -> None:
@@ -593,12 +592,14 @@ def _shard0_rows(rows: int, world: int) -> list[int]:
     return [max(0, min(step, rows - rank * step)) for rank in range(world)]
 
 
-def _coalesces(data: torch.Tensor) -> bool:
+def _is_coalescible(data: torch.Tensor) -> bool:
+    """A 1-D-mesh ``Shard(0)`` DTensor; a ``_StridedShard`` compares equal to ``Shard(0)`` but is not row-contiguous."""
     return (
         isinstance(data, DTensor)
         and data.ndim > 0
         and data.device_mesh.ndim == 1
-        and tuple(data.placements) == (Shard(0),)
+        and type(data.placements[0]) is Shard
+        and data.placements[0].dim == 0
     )
 
 
@@ -656,7 +657,7 @@ def _send_dense_weights(
         if id(param) in folds:
             folded.add(id(param))
         data = lora_folded_data(param, folds)
-        if budget and _coalesces(data):
+        if budget and _is_coalescible(data):
             if pending and data.device_mesh != pending[0][1].device_mesh:
                 drain()
             pending.append((name, data))
@@ -701,23 +702,29 @@ def gather_and_send_weights(
     # Live EP layers, not has_ep_group: ep_size==1 is still EP-wrapped.
     ep_layers = dict(named_ep_layers(model))
     fp8_plan = Fp8RolloutPlan.for_config(base_transformers_model(model).config) if precision == "fp8_block" else None
-    delta = weight_sync_delta() and agree_delta_push(model, sender)
-    forwarder = (
-        guard.run(
-            partial(
-                _HubForwarder, sender, model, ep_layers, model.prefix if peft else None, guard, fp8_plan, delta=delta
-            )
-        )
-        if sender
-        else None
-    )
     # Out of place, not PEFT's merge/unmerge, whose bf16 unmerge misses the frozen base by a rounding step.
     folds = lora_fold_targets(model) if fold_adapters else {}
-    with xor_masked_shards(model, delta=delta) if weight_sync_delta() else nullcontext():
+    with delta_push(model, sender) as delta:
+        forwarder = (
+            guard.run(
+                partial(
+                    _HubForwarder,
+                    sender,
+                    model,
+                    ep_layers,
+                    model.prefix if peft else None,
+                    guard,
+                    fp8_plan,
+                    delta=delta,
+                )
+            )
+            if sender
+            else None
+        )
         _send_ep_expert_weights(ep_layers, forwarder, guard)
         _send_engine_loaded_buffers(ep_layers, forwarder, getattr(base_transformers_model(model), "config", None))
         _send_dense_weights(model, ep_layers, forwarder, folds)
-    guard.reject()
+        guard.reject()
 
 
 def _finish_and_close(sender: WeightSyncSender) -> None:

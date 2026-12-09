@@ -120,7 +120,7 @@ from halo.trainers.grpo.rollout.engine_preflight import (
     verify_turn_deadline,
 )
 from halo.trainers.grpo.rollout.weight_push import pushes_base, reject_unsyncable_config
-from halo.weight_sync.delta import DELTA_SYNC_PATCH
+from halo.weight_sync.clients.vllm import DELTA_SYNC_PATCH
 from halo.weight_sync.registry import resolve_weight_sync_client
 
 logger = logging.getLogger(__name__)

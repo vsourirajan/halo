@@ -18,10 +18,14 @@ _BIT_DTYPES = {1: torch.uint8, 2: torch.int16, 4: torch.int32, 8: torch.int64}
 
 def _record_writes(model, name: str, mask: torch.Tensor, storages: set[int]) -> list[tuple]:
     """Runs the loader of ``name`` with each ``copy_`` an XOR of a view of ``mask`` into a parameter; returns each write
-    as ``(destination bits, size, stride, offset)`` into ``mask``."""
+    as ``(destination bits, size, stride, offset)`` into ``mask``. Any other write into a parameter raises."""
     bit_dtype = _BIT_DTYPES[mask.element_size()]
     mask_storage = mask.untyped_storage().data_ptr()
-    stock_copy = torch.Tensor.copy_
+    stock_copy, stock_setitem = torch.Tensor.copy_, torch.Tensor.__setitem__
+    refusal = (
+        f"The loader of {name!r} writes other than a same-dtype copy of the pushed tensor into a parameter, so no "
+        f"delta applies in place: unset HALO_WEIGHT_SYNC_DELTA on the trainer."
+    )
     writes = []
 
     def xor_copy_(destination, source, non_blocking=False):
@@ -31,20 +35,22 @@ def _record_writes(model, name: str, mask: torch.Tensor, storages: set[int]) -> 
             or source.shape != destination.shape
             or destination.untyped_storage().data_ptr() not in storages
         ):
-            raise NotImplementedError(
-                f"The loader of {name!r} writes other than a same-dtype copy of the pushed tensor into a parameter, "
-                f"so no delta applies in place: unset HALO_WEIGHT_SYNC_DELTA on the trainer."
-            )
+            raise NotImplementedError(refusal)
         bits = destination.view(bit_dtype)
         bits.bitwise_xor_(source.view(bit_dtype))
         writes.append((bits, tuple(source.size()), tuple(source.stride()), source.storage_offset()))
         return destination
 
-    torch.Tensor.copy_ = xor_copy_
+    def guarded_setitem(destination, index, value):
+        if destination.untyped_storage().data_ptr() in storages:
+            raise NotImplementedError(refusal)
+        return stock_setitem(destination, index, value)
+
+    torch.Tensor.copy_, torch.Tensor.__setitem__ = xor_copy_, guarded_setitem
     try:
         model.load_weights([(name, mask)])
     finally:
-        torch.Tensor.copy_ = stock_copy
+        torch.Tensor.copy_, torch.Tensor.__setitem__ = stock_copy, stock_setitem
     return writes
 
 
@@ -95,11 +101,10 @@ def apply() -> None:
             return stock_receive(self, update_info)
         if not all(is_delta) or session == "full":
             raise RuntimeError("A weight update mixed delta and full chunks.")
-        if not getattr(self, "_halo_has_base", False) or not self.packed:
-            raise RuntimeError(
-                "A delta weight update reached a server with no full update since it started (or an unpacked "
-                "transfer): the trainer pushes full after a restart, so the server restarted mid-sync."
-            )
+        if not self.packed:
+            raise RuntimeError("A delta weight update needs the packed transfer the Halo vLLM client forms.")
+        if not getattr(self, "_halo_has_base", False):
+            raise RuntimeError("A delta weight update reached a server with no full update since it started.")
         self._halo_session = "delta"
         layout = zip(update_info.names, update_info.dtype_names, update_info.shapes, strict=True)
         with disable_mtp_completeness_check():

@@ -1,7 +1,6 @@
 """Delta weight sync (``HALO_WEIGHT_SYNC_DELTA``): each rank keeps its parameter shards' bits as last pushed and XORs
 them into the live shards for a push, so the unchanged gather assembles every hub tensor's flipped bits. The forwarding
-rank sends a tensor's flipped positions alone, and vLLM's ``halo_runtime_delta_sync`` XORs them into the served
-weights in place."""
+rank sends a tensor's flipped positions alone; vLLM's ``halo_runtime_delta_sync`` XORs them into the served weights."""
 
 import weakref
 from collections.abc import Iterator
@@ -10,13 +9,12 @@ from contextlib import contextmanager
 import torch
 from torch.distributed.tensor import DTensor
 
-from halo.env import weight_sync_delta_full_every
+from halo.env import weight_sync_delta, weight_sync_delta_full_every
 from halo.runtime.consensus import rank_max, reject_across_ranks
+from halo.weight_sync.pool import WeightSyncPool
 
 # Joins a hub name, its dtype and its shape into a delta entry's name; the vLLM runtime patch splits on it.
 DELTA_SEPARATOR = "#halo-xor#"
-# The vLLM runtime patch that applies the entries, as the server's identity row names it.
-DELTA_SYNC_PATCH = "halo_runtime_delta_sync"
 _BIT_DTYPES = {1: torch.uint8, 2: torch.int16, 4: torch.int32, 8: torch.int64}
 _MAX_INDEXED_NUMEL = 2**31
 
@@ -48,19 +46,9 @@ def _local_shards(model: torch.nn.Module) -> list[torch.Tensor]:
     return shards
 
 
-def agree_delta_push(model: torch.nn.Module, sender) -> bool:
-    """COLLECTIVE over the world: whether this push sends XOR deltas. The first push, every
-    ``HALO_WEIGHT_SYNC_DELTA_FULL_EVERY``-th and the first after the pool replaced a client go full, as the servers
-    then hold no base the trainer kept. Raises on every rank when the forwarding rank's sender is not a server pool."""
-    reject_across_ranks(
-        None
-        if sender is None or hasattr(sender, "reconnects")
-        else f"HALO_WEIGHT_SYNC_DELTA pushes through the async trainer's server pool, not {type(sender).__name__}: "
-        f"unset it for this trainer.",
-        "delta weight sync",
-        ValueError,
-    )
-    state = _pushed.setdefault(model, _PushedShards())
+def _agree_delta(state: _PushedShards, sender: WeightSyncPool | None) -> bool:
+    """COLLECTIVE over the world. The first push, every ``HALO_WEIGHT_SYNC_DELTA_FULL_EVERY``-th and the first after the
+    pool replaced a client go full, as the servers then hold no base the trainer kept."""
     every = weight_sync_delta_full_every()
     full = (
         state.bits is None
@@ -73,16 +61,29 @@ def agree_delta_push(model: torch.nn.Module, sender) -> bool:
 
 
 @contextmanager
-def xor_masked_shards(model: torch.nn.Module, *, delta: bool) -> Iterator[None]:
-    """Within it, a delta push's live shards hold their XOR against the last push's bits; on exit they hold their
-    trained bits again, and after a push that completed those become the next push's base."""
+def delta_push(model: torch.nn.Module, sender) -> Iterator[bool]:
+    """COLLECTIVE over the world: yields whether this push sends XOR deltas, during which the live shards hold their XOR
+    against the last push's bits. On exit they hold their trained bits again, which a push that raised nothing commits
+    as the next base. Raises on every rank when the forwarding rank's sender is not a :class:`WeightSyncPool`."""
+    if not weight_sync_delta():
+        yield False
+        return
+    reject_across_ranks(
+        None
+        if sender is None or isinstance(sender, WeightSyncPool)
+        else f"HALO_WEIGHT_SYNC_DELTA pushes through the async trainer's server pool, not {type(sender).__name__}: "
+        f"unset it for this trainer.",
+        "delta weight sync",
+        ValueError,
+    )
     state = _pushed.setdefault(model, _PushedShards())
+    delta = _agree_delta(state, sender)
     shards = _local_shards(model)
     if delta:
         for shard, base in zip(shards, state.bits, strict=True):
             _bits(shard).bitwise_xor_(_bits(base))
     try:
-        yield
+        yield delta
     finally:
         if delta:
             for shard, base in zip(shards, state.bits, strict=True):

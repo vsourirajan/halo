@@ -28,7 +28,6 @@ from halo.weight_sync.clients.base import (
     unservable_bailing_model_types,
 )
 from halo.weight_sync.clients.server_calls import AsyncCall, announced_wait
-from halo.weight_sync.delta import DELTA_SYNC_PATCH
 from halo.weight_sync.staging import PackedChunkStager, StagedChunk
 from halo.weight_sync.transport.bounded_waits import CHUNK_SYNC_TIMEOUT_S
 from halo.weight_sync.transport.packed_broadcast import PACKED_BUFFER_BYTES, PACKED_NUM_BUFFERS, broadcast_packed
@@ -49,6 +48,8 @@ _STRICT_TOOL_CALLING_KEY = "VLLM_ENFORCE_STRICT_TOOL_CALLING"
 # Without it the server registers no runtime adapter route, and a load answers 404.
 _RUNTIME_LORA_KEY = "VLLM_ALLOW_RUNTIME_LORA_UPDATING"
 _TOKEN_ID_PREFIX = "token_id:"
+# The runtime patch that applies a delta push (HALO_WEIGHT_SYNC_DELTA), as the identity row names it.
+DELTA_SYNC_PATCH = "halo_runtime_delta_sync"
 
 
 class VLLMWeightSyncClient(WeightSyncClientBase):
