@@ -26,7 +26,7 @@ from typing import Any
 from datasets import load_dataset
 from rdkit import Chem, RDLogger
 
-from scripts.environments.preparation.drug_discovery.nebius_synthesize import _load_drug_discovery_env_cls
+from halo.environments.tasks.drug_discovery import DrugDiscoveryEnvironment
 from scripts.environments.preparation.drug_discovery.oracles import generate_tasks, load_molecule_pool
 from scripts.environments.preparation.drug_discovery.scaffolds import (
     audit_contamination,
@@ -59,7 +59,6 @@ _UNIFORM_DEFAULTS: dict[str, Any] = {
 _FORMATS_WITH_INSTRUCTIONS: tuple[tuple[str, str], ...] = (
     ("fmt_00", "Wrap your final answer in double parentheses: ((answer))."),
     ("fmt_01", "Format your final answer as (Answer: value)."),
-    ("fmt_03", "Format your final answer as Answer is [value]."),
     ("fmt_04", "Format your final answer as [Answer: value]."),
     ("fmt_05", "Wrap your final answer in double brackets: [[value]]."),
     ("fmt_07", "Wrap your final answer in \\boxed{value}."),
@@ -77,7 +76,10 @@ _FORMATS_WITH_INSTRUCTIONS: tuple[tuple[str, str], ...] = (
 _MC_LETTER_RE = re.compile(r"^\(?([A-Ja-j])\)?\.?$")
 _MC_OPT_A_RE = re.compile(r"(?:^|\n|\s)(?:\(?A[).:]|\*\*A\*\*|A\s*[-–:])")
 _MC_OPT_B_RE = re.compile(r"(?:^|\n|\s)(?:\(?B[).:]|\*\*B\*\*|B\s*[-–:])")
-_VISUAL_REF_RE = re.compile(r"\b(?:shown in the (?:figure|diagram|graph|image|picture)|refer to the (?:figure|diagram|image)|see figure\s*\d*)\b", re.I)
+_VISUAL_REF_RE = re.compile(
+    r"\b(?:shown in the (?:figure|diagram|graph|image|picture)|refer to the (?:figure|diagram|image)|see figure\s*\d*)\b",
+    re.I,
+)
 _CLEAN_NUM_RE = re.compile(r"^[+-]?\d+(?:,\d{3})*(?:\.\d+)?(?:[eE][+-]?\d+)?$")
 
 
@@ -275,7 +277,9 @@ def _parse_webinstruct_row(raw: dict[str, Any], rng: random.Random, source: str,
             val = float(cleaned)
         except ValueError:
             return None
-        match_rule = {"rule": "abs_window", "abs_tol": 1e-3} if abs(val) < 1e-2 else {"rule": "rel_window", "rel_tol": 0.01}
+        match_rule = (
+            {"rule": "abs_window", "abs_tol": 1e-3} if abs(val) < 1e-2 else {"rule": "rel_window", "rel_tol": 0.01}
+        )
         lit_type, expected = "float", cleaned
     elif atype == "Boolean":
         low = a.lower()
@@ -326,7 +330,18 @@ def build_webinstruct_slices(
     test_gk: list[dict[str, Any]] = []
     test_questions: set[str] = set()
 
-    gk_cats = {"History", "Economics", "Business", "Physics", "Biology", "Psychology", "Law", "Philosophy", "Health", "Chemistry"}
+    gk_cats = {
+        "History",
+        "Economics",
+        "Business",
+        "Physics",
+        "Biology",
+        "Psychology",
+        "Law",
+        "Philosophy",
+        "Health",
+        "Chemistry",
+    }
     for raw in test_ds:
         q_norm = str(raw.get("question") or "").strip().lower()
         if q_norm:
@@ -472,14 +487,13 @@ def build_instruction_following_rows(
             )
         elif kind == 1:
             # 3-step serial dilution + stoichiometry mass calculation with strict custom output_regex
-            stock_mm = round(rng.uniform(5.0, 40.0), 2)       # mM
-            df1 = rng.choice([4, 5, 8, 10, 12])               # first dilution factor
-            df2 = rng.choice([2.5, 3, 5, 6, 8])               # second dilution factor
+            stock_mm = round(rng.uniform(5.0, 40.0), 2)  # mM
+            df1 = rng.choice([4, 5, 8, 10, 12])  # first dilution factor
+            df2 = rng.choice([2.5, 3, 5, 6, 8])  # second dilution factor
             final_vol_ml = round(rng.uniform(12.0, 85.0), 1)  # mL of final working solution
-            mw = round(rng.uniform(240.0, 560.0), 2)          # g/mol
-            # final_conc (mM = umol/mL) = stock_mm / (df1 * df2)
-            # umoles = final_conc * final_vol_ml
-            # mass_ug = umoles * mw (since 1 umol * g/mol = 1 ug) -> mass_mg = mass_ug / 1000
+            mw = round(rng.uniform(240.0, 560.0), 2)  # g/mol
+            # The final concentration in mM (umol/mL) is the stock over both dilutions; times the final volume gives
+            # umol, and 1 umol at MW g/mol weighs MW ug.
             mass_mg = round((stock_mm / (df1 * df2)) * final_vol_ml * mw / 1000.0, 3)
             tag = rng.choice(["MASS_MG", "FINAL_MG", "SOLUTE_MG", "RESULT_MG"])
             prompt = (
@@ -506,7 +520,13 @@ def build_instruction_following_rows(
         elif kind == 2:
             # 3-level nested boolean + arithmetic + XOR laboratory release gate (no backticks around true/false!)
             a, b, c, d, e, f = (rng.randint(10, 95) for _ in range(6))
-            ta, tb, tcd, te, tf = rng.randint(25, 70), rng.randint(35, 80), rng.randint(75, 130), rng.randint(30, 75), rng.randint(50, 90)
+            ta, tb, tcd, te, tf = (
+                rng.randint(25, 70),
+                rng.randint(35, 80),
+                rng.randint(75, 130),
+                rng.randint(30, 75),
+                rng.randint(50, 90),
+            )
             cond_main = (a >= ta) and (b <= tb)
             cond_xor = ((c + d) > tcd) != (e < te)
             cond_veto = not (f > tf and (a - b) < 0)
@@ -626,7 +646,7 @@ def build_instruction_following_rows(
 
 def verify_all_rows_in_env(rows: list[dict[str, Any]], label: str) -> None:
     """Confirm every row resets cleanly in ``DrugDiscoveryEnvironment`` with valid contracts and workbench JSON."""
-    env = _load_drug_discovery_env_cls()()
+    env = DrugDiscoveryEnvironment()
     for i, r in enumerate(rows):
         ctx = {k: v for k, v in r.items() if k != "prompt"}
         try:
@@ -660,15 +680,21 @@ def main() -> None:
 
     # 2. Drug Discovery (already scaffold-split & Stage A / C processed)
     dd_train = [
-        normalize_row({**r, "source": "drug_discovery_smdd" if r["task_family"].startswith("smdd_") else "drug_discovery_ddb"})
+        normalize_row(
+            {**r, "source": "drug_discovery_smdd" if r["task_family"].startswith("smdd_") else "drug_discovery_ddb"}
+        )
         for r in load_jsonl(args.dd_dir / args.dd_train_file)
     ]
     dd_eval = [
-        normalize_row({**r, "source": "drug_discovery_smdd" if r["task_family"].startswith("smdd_") else "drug_discovery_ddb"})
+        normalize_row(
+            {**r, "source": "drug_discovery_smdd" if r["task_family"].startswith("smdd_") else "drug_discovery_ddb"}
+        )
         for r in load_jsonl(args.dd_dir / args.dd_eval_file)
     ]
     dd_fresh = [
-        normalize_row({**r, "source": "drug_discovery_smdd" if r["task_family"].startswith("smdd_") else "drug_discovery_ddb"})
+        normalize_row(
+            {**r, "source": "drug_discovery_smdd" if r["task_family"].startswith("smdd_") else "drug_discovery_ddb"}
+        )
         for r in load_jsonl(args.dd_dir / args.dd_fresh_file)
     ]
 
@@ -679,17 +705,20 @@ def main() -> None:
     if_train = build_instruction_following_rows(
         count=args.if_train_count, seed=args.seed + 20, source="if_anchor", prefix="train"
     )
-    gc_if = build_instruction_following_rows(
-        count=50, seed=args.seed + 9001, source="general_check_if", prefix="gc"
-    )
+    gc_if = build_instruction_following_rows(count=50, seed=args.seed + 9001, source="general_check_if", prefix="gc")
     # 50 disjoint-seed multi-turn tool-use tasks (pure KB/3D-geometry/genetics/protein-eng tool use: 0% SMILES overlap)
     gc_tool_families = (
         "ddb_target_id_genetics",
         "ddb_molecular_biology",
         "smdd_type2_interaction_points_3d",
     )
-    gc_tool_raw = generate_tasks(load_molecule_pool(None), count=50, seed=args.seed + 9002, families=gc_tool_families, split_tag="GC")
-    gc_tool = [normalize_row({**r, "id": f"gc_tool_{i:03d}", "source": "general_check_tool"}) for i, r in enumerate(gc_tool_raw)]
+    gc_tool_raw = generate_tasks(
+        load_molecule_pool(None), count=50, seed=args.seed + 9002, families=gc_tool_families, split_tag="GC"
+    )
+    gc_tool = [
+        normalize_row({**r, "id": f"gc_tool_{i:03d}", "source": "general_check_tool"})
+        for i, r in enumerate(gc_tool_raw)
+    ]
 
     # Assemble outputs
     rng = random.Random(args.seed)

@@ -3,19 +3,22 @@ Bemis-Murcko scaffold, and normalized text n-grams) for drug-discovery train/eva
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
+import random
 import re
+from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 try:
     from rdkit import Chem, DataStructs, RDLogger
-    from rdkit.Chem import Descriptors, QED, rdFingerprintGenerator, rdMolDescriptors
+    from rdkit.Chem import QED, Descriptors, rdFingerprintGenerator, rdMolDescriptors
     from rdkit.Chem.FilterCatalog import FilterCatalog, FilterCatalogParams
-    from rdkit.Chem.Scaffolds import MurckoScaffold
     from rdkit.Chem.inchi import MolToInchiKey
+    from rdkit.Chem.Scaffolds import MurckoScaffold
 
     RDLogger.DisableLog("rdApp.*")
     HAS_RDKIT = True
@@ -52,21 +55,15 @@ def _murcko_scaffold_smiles(mol) -> str:
         pass
     rw = Chem.RWMol(mol)
     while True:
-        to_remove = [
-            atom.GetIdx()
-            for atom in rw.GetAtoms()
-            if not atom.IsInRing() and atom.GetDegree() <= 1
-        ]
+        to_remove = [atom.GetIdx() for atom in rw.GetAtoms() if not atom.IsInRing() and atom.GetDegree() <= 1]
         if not to_remove:
             break
         for idx in sorted(to_remove, reverse=True):
             rw.RemoveAtom(idx)
     if rw.GetNumAtoms() == 0:
         return Chem.MolToSmiles(mol, canonical=True)
-    try:
+    with contextlib.suppress(Exception):
         Chem.SanitizeMol(rw)
-    except Exception:
-        pass
     return Chem.MolToSmiles(rw, canonical=True)
 
 
@@ -221,7 +218,7 @@ def partition_by_scaffold(
         by_scaffold.setdefault(ident.murcko_scaffold, []).append(enriched)
 
     def _bucket_score(scaffold: str) -> float:
-        h = hashlib.sha256(f"{seed}:{scaffold}".encode("utf-8")).digest()
+        h = hashlib.sha256(f"{seed}:{scaffold}".encode()).digest()
         return int.from_bytes(h[:8], "big") / (1 << 64)
 
     splits: dict[str, list[dict[str, Any]]] = {"train": [], "eval": [], "fresh": []}
@@ -334,8 +331,6 @@ def measure_prompt_diversity(
 ) -> dict[str, Any]:
     """Quantify prompt diversity via pairwise word 5-gram / 8-gram Jaccard overlap and distinct n-gram ratios,
     reported both overall and per ``task_family`` (lower Jaccard & higher distinct ratio = more diverse)."""
-    import random as _random
-    from collections import defaultdict as _defaultdict
 
     def _stats(subset: list[dict[str, Any]]) -> dict[str, Any]:
         texts = [_normalize_text(str(r.get("prompt", ""))) for r in subset]
@@ -362,7 +357,7 @@ def measure_prompt_diversity(
 
         all_pairs = [(i, j) for i in range(n) for j in range(i + 1, n)]
         if len(all_pairs) > max_pairs_per_group:
-            rng = _random.Random(seed)
+            rng = random.Random(seed)
             pairs = rng.sample(all_pairs, max_pairs_per_group)
         else:
             pairs = all_pairs
@@ -386,7 +381,7 @@ def measure_prompt_diversity(
             "max_pairwise_jaccard_8gram": round(max(j8_vals), 4),
         }
 
-    by_fam: dict[str, list[dict[str, Any]]] = _defaultdict(list)
+    by_fam: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for r in rows:
         by_fam[str(r.get("task_family", "default"))].append(r)
     return {

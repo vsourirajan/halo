@@ -5,12 +5,16 @@ and strict logical-integrity round-trip guard."""
 import json
 import math
 
+import pytest
+
 from halo.environments.tasks.drug_discovery_grader import drug_discovery_reward
 from scripts.environments.preparation.drug_discovery.nebius_synthesize import validate_round_trip
 from scripts.environments.preparation.drug_discovery.oracles import load_molecule_pool
 from scripts.environments.preparation.drug_discovery.oracles_v3 import (
     V3_TASK_FAMILIES,
+    _centroid_shortcuts,
     _has_nitrile,
+    _projection_shortcuts,
     generate_v3_tasks,
 )
 from scripts.environments.preparation.drug_discovery.scaffolds import (
@@ -79,8 +83,17 @@ def _solve_v3(row: dict) -> tuple[str, int]:
     if fam == "pharmacophore_sar_induction":
         rule = spec["rule_desc"]
         keys = (
-            "mw", "logp", "tpsa", "hbd", "hba", "rot_bonds",
-            "aromatic_rings", "has_heterocycle", "has_halogen", "has_amide", "has_sulfonamide",
+            "mw",
+            "logp",
+            "tpsa",
+            "hbd",
+            "hba",
+            "rot_bonds",
+            "aromatic_rings",
+            "has_heterocycle",
+            "has_halogen",
+            "has_amide",
+            "has_sulfonamide",
         )
         expr = rule
         for k in sorted(keys, key=len, reverse=True):
@@ -240,12 +253,30 @@ def test_strict_round_trip_guard_catches_and_to_or_and_dropped_thresholds():
 
 
 def test_measure_prompt_diversity_distinguishes_templated_vs_varied_prompts():
-    ident = [{"task_family": "a", "prompt": "Please analyze compound CMPD_01 for target TYK2 with threshold 0.30 and return boxed answer."} for _ in range(4)]
+    ident = [
+        {
+            "task_family": "a",
+            "prompt": "Please analyze compound CMPD_01 for target TYK2 with threshold 0.30 and return boxed answer.",
+        }
+        for _ in range(4)
+    ]
     varied = [
-        {"task_family": "a", "prompt": "Email from chemistry lead: review CMPD_01 potency against TYK2 under budget 10."},
-        {"task_family": "a", "prompt": "ELN bench log entry: screen fourteen kinase inhibitors for microsomal stability and clearance."},
-        {"task_family": "a", "prompt": "Governance deck summary: prioritize oral CNS analogs minimizing hERG risk below threshold."},
-        {"task_family": "a", "prompt": "CRO work order ticket: run epistasis calculations on sixteen double mutants prior to DSF."},
+        {
+            "task_family": "a",
+            "prompt": "Email from chemistry lead: review CMPD_01 potency against TYK2 under budget 10.",
+        },
+        {
+            "task_family": "a",
+            "prompt": "ELN bench log entry: screen fourteen kinase inhibitors for microsomal stability and clearance.",
+        },
+        {
+            "task_family": "a",
+            "prompt": "Governance deck summary: prioritize oral CNS analogs minimizing hERG risk below threshold.",
+        },
+        {
+            "task_family": "a",
+            "prompt": "CRO work order ticket: run epistasis calculations on sixteen double mutants prior to DSF.",
+        },
     ]
     d_ident = measure_prompt_diversity(ident)
     d_varied = measure_prompt_diversity(varied)
@@ -275,3 +306,68 @@ def test_negative_controls_fail_on_all_5_v3_families():
         if row["grading_mode"] == "interaction_points_3d":
             assert drug_discovery_reward("0,0,0,Donor\n0,0,0,Acceptor\n0,0,0,Aromatic", row["answer"], row) == 0.0
 
+
+def _site_truth_and_shortcuts(site: dict) -> tuple[list[float], list[list[float]]]:
+    if "weights_abc" in site:
+        atoms = [site["atom_a_xyz"], site["atom_b_xyz"], site["atom_c_xyz"]]
+        truth = [sum(w * a[i] for w, a in zip(site["weights_abc"], atoms, strict=True)) for i in range(3)]
+        return truth, _centroid_shortcuts(atoms, tuple(site["weights_abc"]))
+    anchor, vec, dist = site["anchor_xyz"], site["direction_vec"], site["ideal_contact_dist_A"]
+    norm = math.sqrt(sum(v * v for v in vec))
+    return [a + dist * v / norm for a, v in zip(anchor, vec, strict=True)], _projection_shortcuts(anchor, vec, dist)
+
+
+def test_pocket_shortcut_methods_score_zero():
+    """Averaging the lining atoms, taking one atom, mispairing the weights, or skipping the projection lands
+    outside the tolerance on every site, so no shortcut earns credit."""
+    rows = generate_v3_tasks(load_molecule_pool(None), count=len(V3_TASK_FAMILIES) * 40, seed=4242, split_tag="SC")
+    rows = [r for r in rows if r["task_family"] == "pocket_pharmacophore_3d"]
+    assert {r["oracle_spec"]["geo_mode"] for r in rows} == {"vector_projection", "weighted_centroid"}
+    for row in rows:
+        spec = row["oracle_spec"]
+        residues = json.loads(row["workbench"])["kb"]["pocket_residues"]
+        sites = [s for s in residues if s["site_region"] == spec["target_region"]]
+        solved = [_site_truth_and_shortcuts(s) for s in sites]
+        for truth, wrong in solved:
+            assert all(math.dist(truth, q) > spec["tol"] for q in wrong), row["id"]
+        for k in range(4 if spec["geo_mode"] == "weighted_centroid" else 3):
+            points = [w[k] for _, w in solved]
+            lines = [
+                f"{p[0]:.2f},{p[1]:.2f},{p[2]:.2f},{s['conserved_ligand_contact']}"
+                for p, s in zip(points, sites, strict=True)
+            ]
+            assert drug_discovery_reward("\n".join(lines), row["answer"], row) == 0.0, (row["id"], k)
+
+
+def test_selection_and_induction_tasks_defeat_their_shortcuts():
+    rows = generate_v3_tasks(load_molecule_pool(None), count=len(V3_TASK_FAMILIES) * 40, seed=2468, split_tag="SH")
+    by_family = {f: [r for r in rows if r["task_family"] == f] for f in V3_TASK_FAMILIES}
+
+    hottest = 0
+    for row in by_family["protein_epistasis_design"]:
+        tm = {v: a["Tm_C"] for v, a in json.loads(row["workbench"])["assays"].items()}
+        hottest += max(tm, key=tm.get) == row["answer"]
+    assert hottest <= 0.25 * len(by_family["protein_epistasis_design"])
+
+    potent = 0
+    for row in by_family["smiles_admet_efficiency"]:
+        wb, spec = json.loads(row["workbench"]), row["oracle_spec"]
+        assays, heavy = wb["assays"], {m: v["heavy_atoms"] for m, v in wb["molecules"].items()}
+        potent += max(spec["eligible"], key=lambda m: assays[m]["pIC50"]) == row["answer"]
+        assert len({a["cl_int"] for a in assays.values()}) >= 10, row["id"]
+        passing = [
+            m
+            for m, a in assays.items()
+            if 1.37 * a["pIC50"] / heavy[m] >= spec["le_cut"]
+            and a["pIC50"] - a["logD"] >= spec["lle_cut"]
+            and a["cl_int"] <= spec["cl_cut"]
+        ]
+        assert any(m not in spec["eligible"] for m in passing), f"{row['id']}: skipping the screen loses nothing"
+    assert potent <= 0.4 * len(by_family["smiles_admet_efficiency"])
+
+    rules = [r["oracle_spec"]["rule_desc"] for r in by_family["pharmacophore_sar_induction"]]
+    assert len(set(rules)) >= 0.9 * len(rules)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

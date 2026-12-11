@@ -1,23 +1,26 @@
 #!/usr/bin/env python
 """Principled two-model US Nebius Token Factory datagen pipeline:
-  Stage A (Generator): US model (default ``openai/gpt-oss-120b``) rewrites deterministic oracle specs into diverse,
-      realistic medicinal-chemistry & discovery prompts without ever modifying ground-truth answers.
-  Stage B (Round-Trip Validator): Programmatically checks every required literal token (IDs, thresholds, format cues).
-  Stage C (Blind Verifier / Solver): Stronger US reasoning model (default ``thinkingmachines/Inkling-2-Small``) runs
-      a full in-process multi-turn DrugDiscoveryEnvironment rollout against the prompt and verifies solvability."""
+Stage A (Generator): US model (default ``openai/gpt-oss-120b``) rewrites deterministic oracle specs into diverse,
+    realistic medicinal-chemistry & discovery prompts without ever modifying ground-truth answers.
+Stage B (Round-Trip Validator): Programmatically checks every required literal token (IDs, thresholds, format cues).
+Stage C (Blind Verifier / Solver): Stronger US reasoning model (default ``thinkingmachines/Inkling-2-Small``) runs
+    a full in-process multi-turn DrugDiscoveryEnvironment rollout against the prompt and verifies solvability."""
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import json
 import os
 import re
+import time
 from pathlib import Path
 from typing import Any
 
 from openai import AsyncOpenAI
 
+from halo.environments.tasks.drug_discovery import DrugDiscoveryEnvironment
 from scripts.environments.preparation.drug_discovery.scaffolds import (
     load_jsonl,
     measure_prompt_diversity,
@@ -29,37 +32,6 @@ DEFAULT_GENERATOR_MODEL = "openai/gpt-oss-120b"
 DEFAULT_VERIFIER_MODEL = "reflection/beam"
 
 
-def _load_drug_discovery_env_cls():
-    """Import ``DrugDiscoveryEnvironment`` directly, bypassing ``halo/__init__.py``'s torch/transformers setup on
-    CPU-only laptops running offline datagen."""
-    try:
-        from halo.environments.tasks.drug_discovery import DrugDiscoveryEnvironment
-
-        return DrugDiscoveryEnvironment
-    except ModuleNotFoundError:
-        import sys
-        import types
-
-        repo_root = Path(__file__).resolve().parents[4]
-        if str(repo_root) not in sys.path:
-            sys.path.insert(0, str(repo_root))
-        if "halo" not in sys.modules:
-            pkg = types.ModuleType("halo")
-            pkg.__path__ = [str(repo_root / "halo")]
-            sys.modules["halo"] = pkg
-        if "numpy" not in sys.modules:
-            np_stub = types.ModuleType("numpy")
-            np_stub.ndarray = object
-            sys.modules["numpy"] = np_stub
-        if "transformers" not in sys.modules:
-            tf_stub = types.ModuleType("transformers")
-            tf_stub.AutoTokenizer = object
-            sys.modules["transformers"] = tf_stub
-        from halo.environments.tasks.drug_discovery import DrugDiscoveryEnvironment
-
-        return DrugDiscoveryEnvironment
-
-
 def _load_env_file(path: Path) -> None:
     if not path.is_file():
         return
@@ -69,6 +41,7 @@ def _load_env_file(path: Path) -> None:
             continue
         key, val = line.split("=", 1)
         os.environ.setdefault(key.strip(), val.strip().strip('"').strip("'"))
+
 
 _PERSONAS: tuple[str, ...] = (
     "a concise project-lead email to a computational chemist",
@@ -101,11 +74,23 @@ _ID_TOKEN_RE = re.compile(r"\b(?:CMPD|HIT|PAT|CHEM|SAR|HOP|OPT|ASM|REF|FRAG|DM|T
 _BACKTICK_IDENT_RE = re.compile(r"`([A-Za-z_][A-Za-z0-9_]*)`")
 _NUM_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_])-?\d+(?:\.\d+)?(?![A-Za-z0-9_])")
 _EXPLICIT_EXCLUSION_RE = re.compile(r"\b(?:NO\s+[a-z]+|NEITHER\b|must\s+not\b|excluding\b)")
-_ANY_NEG_RE = re.compile(r"\b(?:no|not|neither|nor|without|exclude|excluding|ignore|ignoring|omit|free of|lack|lacking|non-)\b", re.I)
+_ANY_NEG_RE = re.compile(
+    r"\b(?:no|not|neither|nor|without|exclude|excluding|ignore|ignoring|omit|free of|lack|lacking|non-)\b", re.I
+)
 _OR_LOGIC_RE = re.compile(r"\bor\b", re.I)
 _SMALL_NUM_WORDS = {
-    "2": "two", "3": "three", "4": "four", "5": "five", "6": "six", "7": "seven",
-    "8": "eight", "9": "nine", "10": "ten", "12": "twelve", "14": "fourteen", "16": "sixteen",
+    "2": "two",
+    "3": "three",
+    "4": "four",
+    "5": "five",
+    "6": "six",
+    "7": "seven",
+    "8": "eight",
+    "9": "nine",
+    "10": "ten",
+    "12": "twelve",
+    "14": "fourteen",
+    "16": "sixteen",
 }
 _FORMAT_CUES = ("\\boxed{", "<final_answer>", "[Answer:", "((", "```python", "x,y,z,type")
 
@@ -130,10 +115,8 @@ def _normalize_dashes(text: str) -> str:
 def _numeric_values(text: str) -> set[str]:
     vals: set[str] = set()
     for tok in _NUM_TOKEN_RE.findall(_normalize_dashes(text)):
-        try:
+        with contextlib.suppress(ValueError):
             vals.add(f"{float(tok):.4g}")
-        except ValueError:
-            pass
     return vals
 
 
@@ -168,6 +151,7 @@ def validate_round_trip(
 
     # Guard against accidental AND -> OR logic flips on conjunctive filter/gating families.
     if task_family not in ("pharmacophore_sar_induction", "pocket_pharmacophore_3d"):
+
         def _count_logic_or(txt: str) -> int:
             cleaned = re.sub(r"\bBr,?\s+or\s+I\b", "", txt, flags=re.I)
             cleaned = re.sub(r"\bno\s+[a-z\s,]+?\bor\b", "", cleaned, flags=re.I)
@@ -289,10 +273,8 @@ async def process_rows(
     max_turns: int,
     request_timeout: float = 90.0,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    import time
-
     client = AsyncOpenAI(base_url=base_url, api_key=api_key, timeout=request_timeout, max_retries=2)
-    env = None if skip_verify else _load_drug_discovery_env_cls()(max_turns=max_turns)
+    env = None if skip_verify else DrugDiscoveryEnvironment(max_turns=max_turns)
     sem = asyncio.Semaphore(max_concurrency)
     done_count = 0
     stats = {
@@ -369,10 +351,10 @@ async def process_rows(
             if len(rows) <= 50 or done_count % 100 == 0 or done_count == len(rows):
                 status = "PASS" if kept_row is not None else "FAIL"
                 print(
-                    f"[{done_count:4d}/{len(rows)}] {row.get('id','?'):18s} {status} "
+                    f"[{done_count:4d}/{len(rows)}] {row.get('id', '?'):18s} {status} "
                     f"rw_ok={stats['rewrite_accepted']} rw_fb={stats['rewrite_fallback']} "
-                    f"gen_tok={stats['generator_prompt_tokens']+stats['generator_completion_tokens']:,} "
-                    f"({time.monotonic()-t0:.1f}s)",
+                    f"gen_tok={stats['generator_prompt_tokens'] + stats['generator_completion_tokens']:,} "
+                    f"({time.monotonic() - t0:.1f}s)",
                     flush=True,
                 )
             return kept_row
@@ -385,7 +367,9 @@ async def process_rows(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Two-model US Nebius Token Factory prompt synthesis + blind verification.")
+    parser = argparse.ArgumentParser(
+        description="Two-model US Nebius Token Factory prompt synthesis + blind verification."
+    )
     parser.add_argument("--input", type=Path, required=True, help="Input oracle JSONL from oracles.py.")
     parser.add_argument("--output", type=Path, required=True, help="Output verified JSONL.")
     parser.add_argument("--stats-out", type=Path, default=None, help="Optional JSON file for token/pass accounting.")

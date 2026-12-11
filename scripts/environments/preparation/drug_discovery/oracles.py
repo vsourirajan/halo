@@ -21,6 +21,8 @@ import random
 from pathlib import Path
 from typing import Any
 
+from datasets import load_dataset
+
 from scripts.environments.preparation.drug_discovery.scaffolds import (
     HAS_RDKIT,
     compute_rdkit_descriptors,
@@ -34,30 +36,558 @@ from scripts.environments.preparation.drug_discovery.scaffolds import (
 
 # Diverse public medicinal-chemistry seed library used when no external ChEMBL/ZINC table is passed.
 _SEED_SMILES: tuple[tuple[str, str, dict[str, Any]], ...] = (
-    ("aspirin_like", "CC(=O)Oc1ccccc1C(=O)O", {"mw": 180.16, "logp": 1.31, "tpsa": 63.6, "hbd": 1, "hba": 3, "rot_bonds": 2, "aromatic_rings": 1, "aliphatic_rings": 0, "heavy_atoms": 13, "qed": 0.55, "has_sulfonamide": False, "has_amide": False, "has_carboxylic_acid": True, "has_basic_amine": False, "has_halogen": False, "has_heterocycle": False, "has_structural_alert": False}),
-    ("acetaminophen_like", "CC(=O)Nc1ccc(O)cc1", {"mw": 151.16, "logp": 1.35, "tpsa": 49.33, "hbd": 2, "hba": 2, "rot_bonds": 1, "aromatic_rings": 1, "aliphatic_rings": 0, "heavy_atoms": 11, "qed": 0.59, "has_sulfonamide": False, "has_amide": True, "has_carboxylic_acid": False, "has_basic_amine": False, "has_halogen": False, "has_heterocycle": False, "has_structural_alert": False}),
-    ("ibuprofen_like", "CC(C)Cc1ccc(C(C)C(=O)O)cc1", {"mw": 206.28, "logp": 3.07, "tpsa": 37.3, "hbd": 1, "hba": 1, "rot_bonds": 4, "aromatic_rings": 1, "aliphatic_rings": 0, "heavy_atoms": 15, "qed": 0.82, "has_sulfonamide": False, "has_amide": False, "has_carboxylic_acid": True, "has_basic_amine": False, "has_halogen": False, "has_heterocycle": False, "has_structural_alert": False}),
-    ("celecoxib_like", "Cc1ccc(-c2cc(C(F)(F)F)nn2-c2ccc(S(N)(=O)=O)cc2)cc1", {"mw": 381.38, "logp": 3.51, "tpsa": 77.98, "hbd": 1, "hba": 4, "rot_bonds": 3, "aromatic_rings": 3, "aliphatic_rings": 0, "heavy_atoms": 26, "qed": 0.72, "has_sulfonamide": True, "has_amide": False, "has_carboxylic_acid": False, "has_basic_amine": False, "has_halogen": True, "has_heterocycle": True, "has_structural_alert": False}),
-    ("sildenafil_like", "CCCc1nn(C)c2c(=O)[nH]c(-c3cc(S(=O)(=O)N4CCN(C)CC4)ccc3OCC)nc12", {"mw": 474.59, "logp": 1.61, "tpsa": 113.42, "hbd": 1, "hba": 8, "rot_bonds": 7, "aromatic_rings": 3, "aliphatic_rings": 1, "heavy_atoms": 33, "qed": 0.54, "has_sulfonamide": True, "has_amide": True, "has_carboxylic_acid": False, "has_basic_amine": True, "has_halogen": False, "has_heterocycle": True, "has_structural_alert": False}),
-    ("imatinib_like", "Cc1ccc(NC(=O)c2ccc(CN3CCN(C)CC3)cc2)cc1Nc1nccc(-c2cccnc2)n1", {"mw": 493.61, "logp": 4.59, "tpsa": 86.28, "hbd": 2, "hba": 7, "rot_bonds": 7, "aromatic_rings": 4, "aliphatic_rings": 1, "heavy_atoms": 37, "qed": 0.39, "has_sulfonamide": False, "has_amide": True, "has_carboxylic_acid": False, "has_basic_amine": True, "has_halogen": False, "has_heterocycle": True, "has_structural_alert": False}),
-    ("erlotinib_like", "COCCOc1cc2ncnc(Nc3cccc(C#C)c3)c2cc1OCCOC", {"mw": 393.44, "logp": 3.41, "tpsa": 74.73, "hbd": 1, "hba": 7, "rot_bonds": 10, "aromatic_rings": 3, "aliphatic_rings": 0, "heavy_atoms": 29, "qed": 0.44, "has_sulfonamide": False, "has_amide": False, "has_carboxylic_acid": False, "has_basic_amine": False, "has_halogen": False, "has_heterocycle": True, "has_structural_alert": False}),
-    ("metformin_like", "CN(C)C(=N)NC(=N)N", {"mw": 129.17, "logp": -1.03, "tpsa": 91.49, "hbd": 4, "hba": 5, "rot_bonds": 2, "aromatic_rings": 0, "aliphatic_rings": 0, "heavy_atoms": 9, "qed": 0.25, "has_sulfonamide": False, "has_amide": False, "has_carboxylic_acid": False, "has_basic_amine": True, "has_halogen": False, "has_heterocycle": False, "has_structural_alert": False}),
-    ("caffeine_like", "Cn1cnc2c1c(=O)n(C)c(=O)n2C", {"mw": 194.19, "logp": -1.03, "tpsa": 61.82, "hbd": 0, "hba": 6, "rot_bonds": 0, "aromatic_rings": 2, "aliphatic_rings": 0, "heavy_atoms": 14, "qed": 0.54, "has_sulfonamide": False, "has_amide": True, "has_carboxylic_acid": False, "has_basic_amine": False, "has_halogen": False, "has_heterocycle": True, "has_structural_alert": False}),
-    ("fluoxetine_like", "CNCCC(Oc1ccc(C(F)(F)F)cc1)c1ccccc1", {"mw": 309.33, "logp": 4.21, "tpsa": 21.26, "hbd": 1, "hba": 2, "rot_bonds": 6, "aromatic_rings": 2, "aliphatic_rings": 0, "heavy_atoms": 22, "qed": 0.78, "has_sulfonamide": False, "has_amide": False, "has_carboxylic_acid": False, "has_basic_amine": True, "has_halogen": True, "has_heterocycle": False, "has_structural_alert": False}),
-    ("naproxen_like", "COc1ccc2cc(C(C)C(=O)O)ccc2c1", {"mw": 230.26, "logp": 3.04, "tpsa": 46.53, "hbd": 1, "hba": 2, "rot_bonds": 3, "aromatic_rings": 2, "aliphatic_rings": 0, "heavy_atoms": 17, "qed": 0.86, "has_sulfonamide": False, "has_amide": False, "has_carboxylic_acid": True, "has_basic_amine": False, "has_halogen": False, "has_heterocycle": False, "has_structural_alert": False}),
-    ("diclofenac_like", "O=C(O)Cc1ccccc1Nc1c(Cl)cccc1Cl", {"mw": 296.15, "logp": 4.36, "tpsa": 49.33, "hbd": 2, "hba": 2, "rot_bonds": 4, "aromatic_rings": 2, "aliphatic_rings": 0, "heavy_atoms": 19, "qed": 0.87, "has_sulfonamide": False, "has_amide": False, "has_carboxylic_acid": True, "has_basic_amine": False, "has_halogen": True, "has_heterocycle": False, "has_structural_alert": False}),
-    ("omeprazole_like", "COc1ccc2[nH]c(S(=O)Cc3ncc(C)c(OC)c3C)nc2c1", {"mw": 345.42, "logp": 2.84, "tpsa": 77.10, "hbd": 1, "hba": 5, "rot_bonds": 5, "aromatic_rings": 3, "aliphatic_rings": 0, "heavy_atoms": 24, "qed": 0.77, "has_sulfonamide": False, "has_amide": False, "has_carboxylic_acid": False, "has_basic_amine": False, "has_halogen": False, "has_heterocycle": True, "has_structural_alert": False}),
-    ("atorvastatin_like", "CC(C)c1c(C(=O)Nc2ccccc2)c(-c2ccccc2)c(-c2ccc(F)cc2)n1CCC(O)CC(O)CC(=O)O", {"mw": 558.65, "logp": 6.31, "tpsa": 111.79, "hbd": 4, "hba": 5, "rot_bonds": 12, "aromatic_rings": 4, "aliphatic_rings": 0, "heavy_atoms": 41, "qed": 0.27, "has_sulfonamide": False, "has_amide": True, "has_carboxylic_acid": True, "has_basic_amine": False, "has_halogen": True, "has_heterocycle": True, "has_structural_alert": False}),
-    ("furosemide_like", "NS(=O)(=O)c1cc(C(=O)O)c(NCc2ccco2)cc1Cl", {"mw": 330.75, "logp": 1.89, "tpsa": 122.63, "hbd": 3, "hba": 5, "rot_bonds": 5, "aromatic_rings": 2, "aliphatic_rings": 0, "heavy_atoms": 21, "qed": 0.75, "has_sulfonamide": True, "has_amide": False, "has_carboxylic_acid": True, "has_basic_amine": False, "has_halogen": True, "has_heterocycle": True, "has_structural_alert": False}),
-    ("propranolol_like", "CC(C)NCC(O)COc1cccc2ccccc12", {"mw": 259.35, "logp": 2.58, "tpsa": 41.49, "hbd": 2, "hba": 3, "rot_bonds": 6, "aromatic_rings": 2, "aliphatic_rings": 0, "heavy_atoms": 19, "qed": 0.84, "has_sulfonamide": False, "has_amide": False, "has_carboxylic_acid": False, "has_basic_amine": True, "has_halogen": False, "has_heterocycle": False, "has_structural_alert": False}),
-    ("sitagliptin_like", "N[C@@H](CC(=O)N1CCn2c(nnc2C(F)(F)F)C1)Cc1cc(F)c(F)cc1F", {"mw": 407.32, "logp": 2.02, "tpsa": 77.04, "hbd": 1, "hba": 5, "rot_bonds": 4, "aromatic_rings": 2, "aliphatic_rings": 1, "heavy_atoms": 28, "qed": 0.78, "has_sulfonamide": False, "has_amide": True, "has_carboxylic_acid": False, "has_basic_amine": True, "has_halogen": True, "has_heterocycle": True, "has_structural_alert": False}),
-    ("losartan_like", "CCCCc1nc(Cl)c(CO)n1Cc1ccc(-c2ccccc2-c2nn[nH]n2)cc1", {"mw": 422.92, "logp": 4.02, "tpsa": 92.51, "hbd": 2, "hba": 6, "rot_bonds": 8, "aromatic_rings": 4, "aliphatic_rings": 0, "heavy_atoms": 30, "qed": 0.62, "has_sulfonamide": False, "has_amide": False, "has_carboxylic_acid": False, "has_basic_amine": False, "has_halogen": True, "has_heterocycle": True, "has_structural_alert": False}),
-    ("ciprofloxacin_like", "O=C(O)c1cn(C2CC2)c2cc(N3CCNCC3)c(F)cc2c1=O", {"mw": 331.35, "logp": 1.58, "tpsa": 74.57, "hbd": 2, "hba": 6, "rot_bonds": 3, "aromatic_rings": 2, "aliphatic_rings": 2, "heavy_atoms": 24, "qed": 0.89, "has_sulfonamide": False, "has_amide": True, "has_carboxylic_acid": True, "has_basic_amine": True, "has_halogen": True, "has_heterocycle": True, "has_structural_alert": False}),
-    ("venetoclax_frag", "CC1(C)CCC(c2ccc(Cl)cc2)=C(CN2CCN(c3ccc(C(=O)NS(=O)(=O)c4ccc(NCC5CCOCC5)c([N+](=O)[O-])c4)c(Oc4cnc5[nH]ccc5c4)c3)CC2)C1", {"mw": 868.46, "logp": 8.12, "tpsa": 174.1, "hbd": 3, "hba": 11, "rot_bonds": 14, "aromatic_rings": 5, "aliphatic_rings": 3, "heavy_atoms": 61, "qed": 0.12, "has_sulfonamide": True, "has_amide": True, "has_carboxylic_acid": False, "has_basic_amine": True, "has_halogen": True, "has_heterocycle": True, "has_structural_alert": True}),
-    ("ruxolitinib_like", "N#CC[C@H](C1CCCC1)n1cc(-c2ncnc3[nH]ccc23)cn1", {"mw": 306.37, "logp": 2.91, "tpsa": 83.18, "hbd": 1, "hba": 5, "rot_bonds": 4, "aromatic_rings": 3, "aliphatic_rings": 1, "heavy_atoms": 23, "qed": 0.81, "has_sulfonamide": False, "has_amide": False, "has_carboxylic_acid": False, "has_basic_amine": False, "has_halogen": False, "has_heterocycle": True, "has_structural_alert": False}),
-    ("baricitinib_like", "CCS(=O)(=O)N1CC(CC#N)(n2cc(-c3ncnc4[nH]ccc34)cn2)C1", {"mw": 371.42, "logp": 0.94, "tpsa": 120.56, "hbd": 1, "hba": 7, "rot_bonds": 5, "aromatic_rings": 3, "aliphatic_rings": 1, "heavy_atoms": 26, "qed": 0.74, "has_sulfonamide": True, "has_amide": False, "has_carboxylic_acid": False, "has_basic_amine": False, "has_halogen": False, "has_heterocycle": True, "has_structural_alert": False}),
-    ("lenalidomide_like", "Nc1cccc2c1CN(C1CCC(=O)NC1=O)C2=O", {"mw": 259.27, "logp": 0.25, "tpsa": 92.50, "hbd": 2, "hba": 4, "rot_bonds": 1, "aromatic_rings": 1, "aliphatic_rings": 2, "heavy_atoms": 19, "qed": 0.83, "has_sulfonamide": False, "has_amide": True, "has_carboxylic_acid": False, "has_basic_amine": True, "has_halogen": False, "has_heterocycle": True, "has_structural_alert": False}),
-    ("osimertinib_like", "C=CC(=O)Nc1cc(Nc2nccc(-c3cn(C)c4ccccc34)n2)c(OC)cc1N(C)CCN(C)C", {"mw": 499.62, "logp": 4.51, "tpsa": 87.55, "hbd": 2, "hba": 7, "rot_bonds": 10, "aromatic_rings": 4, "aliphatic_rings": 0, "heavy_atoms": 37, "qed": 0.34, "has_sulfonamide": False, "has_amide": True, "has_carboxylic_acid": False, "has_basic_amine": True, "has_halogen": False, "has_heterocycle": True, "has_structural_alert": True}),
+    (
+        "aspirin_like",
+        "CC(=O)Oc1ccccc1C(=O)O",
+        {
+            "mw": 180.16,
+            "logp": 1.31,
+            "tpsa": 63.6,
+            "hbd": 1,
+            "hba": 3,
+            "rot_bonds": 2,
+            "aromatic_rings": 1,
+            "aliphatic_rings": 0,
+            "heavy_atoms": 13,
+            "qed": 0.55,
+            "has_sulfonamide": False,
+            "has_amide": False,
+            "has_carboxylic_acid": True,
+            "has_basic_amine": False,
+            "has_halogen": False,
+            "has_heterocycle": False,
+            "has_structural_alert": False,
+        },
+    ),
+    (
+        "acetaminophen_like",
+        "CC(=O)Nc1ccc(O)cc1",
+        {
+            "mw": 151.16,
+            "logp": 1.35,
+            "tpsa": 49.33,
+            "hbd": 2,
+            "hba": 2,
+            "rot_bonds": 1,
+            "aromatic_rings": 1,
+            "aliphatic_rings": 0,
+            "heavy_atoms": 11,
+            "qed": 0.59,
+            "has_sulfonamide": False,
+            "has_amide": True,
+            "has_carboxylic_acid": False,
+            "has_basic_amine": False,
+            "has_halogen": False,
+            "has_heterocycle": False,
+            "has_structural_alert": False,
+        },
+    ),
+    (
+        "ibuprofen_like",
+        "CC(C)Cc1ccc(C(C)C(=O)O)cc1",
+        {
+            "mw": 206.28,
+            "logp": 3.07,
+            "tpsa": 37.3,
+            "hbd": 1,
+            "hba": 1,
+            "rot_bonds": 4,
+            "aromatic_rings": 1,
+            "aliphatic_rings": 0,
+            "heavy_atoms": 15,
+            "qed": 0.82,
+            "has_sulfonamide": False,
+            "has_amide": False,
+            "has_carboxylic_acid": True,
+            "has_basic_amine": False,
+            "has_halogen": False,
+            "has_heterocycle": False,
+            "has_structural_alert": False,
+        },
+    ),
+    (
+        "celecoxib_like",
+        "Cc1ccc(-c2cc(C(F)(F)F)nn2-c2ccc(S(N)(=O)=O)cc2)cc1",
+        {
+            "mw": 381.38,
+            "logp": 3.51,
+            "tpsa": 77.98,
+            "hbd": 1,
+            "hba": 4,
+            "rot_bonds": 3,
+            "aromatic_rings": 3,
+            "aliphatic_rings": 0,
+            "heavy_atoms": 26,
+            "qed": 0.72,
+            "has_sulfonamide": True,
+            "has_amide": False,
+            "has_carboxylic_acid": False,
+            "has_basic_amine": False,
+            "has_halogen": True,
+            "has_heterocycle": True,
+            "has_structural_alert": False,
+        },
+    ),
+    (
+        "sildenafil_like",
+        "CCCc1nn(C)c2c(=O)[nH]c(-c3cc(S(=O)(=O)N4CCN(C)CC4)ccc3OCC)nc12",
+        {
+            "mw": 474.59,
+            "logp": 1.61,
+            "tpsa": 113.42,
+            "hbd": 1,
+            "hba": 8,
+            "rot_bonds": 7,
+            "aromatic_rings": 3,
+            "aliphatic_rings": 1,
+            "heavy_atoms": 33,
+            "qed": 0.54,
+            "has_sulfonamide": True,
+            "has_amide": True,
+            "has_carboxylic_acid": False,
+            "has_basic_amine": True,
+            "has_halogen": False,
+            "has_heterocycle": True,
+            "has_structural_alert": False,
+        },
+    ),
+    (
+        "imatinib_like",
+        "Cc1ccc(NC(=O)c2ccc(CN3CCN(C)CC3)cc2)cc1Nc1nccc(-c2cccnc2)n1",
+        {
+            "mw": 493.61,
+            "logp": 4.59,
+            "tpsa": 86.28,
+            "hbd": 2,
+            "hba": 7,
+            "rot_bonds": 7,
+            "aromatic_rings": 4,
+            "aliphatic_rings": 1,
+            "heavy_atoms": 37,
+            "qed": 0.39,
+            "has_sulfonamide": False,
+            "has_amide": True,
+            "has_carboxylic_acid": False,
+            "has_basic_amine": True,
+            "has_halogen": False,
+            "has_heterocycle": True,
+            "has_structural_alert": False,
+        },
+    ),
+    (
+        "erlotinib_like",
+        "COCCOc1cc2ncnc(Nc3cccc(C#C)c3)c2cc1OCCOC",
+        {
+            "mw": 393.44,
+            "logp": 3.41,
+            "tpsa": 74.73,
+            "hbd": 1,
+            "hba": 7,
+            "rot_bonds": 10,
+            "aromatic_rings": 3,
+            "aliphatic_rings": 0,
+            "heavy_atoms": 29,
+            "qed": 0.44,
+            "has_sulfonamide": False,
+            "has_amide": False,
+            "has_carboxylic_acid": False,
+            "has_basic_amine": False,
+            "has_halogen": False,
+            "has_heterocycle": True,
+            "has_structural_alert": False,
+        },
+    ),
+    (
+        "metformin_like",
+        "CN(C)C(=N)NC(=N)N",
+        {
+            "mw": 129.17,
+            "logp": -1.03,
+            "tpsa": 91.49,
+            "hbd": 4,
+            "hba": 5,
+            "rot_bonds": 2,
+            "aromatic_rings": 0,
+            "aliphatic_rings": 0,
+            "heavy_atoms": 9,
+            "qed": 0.25,
+            "has_sulfonamide": False,
+            "has_amide": False,
+            "has_carboxylic_acid": False,
+            "has_basic_amine": True,
+            "has_halogen": False,
+            "has_heterocycle": False,
+            "has_structural_alert": False,
+        },
+    ),
+    (
+        "caffeine_like",
+        "Cn1cnc2c1c(=O)n(C)c(=O)n2C",
+        {
+            "mw": 194.19,
+            "logp": -1.03,
+            "tpsa": 61.82,
+            "hbd": 0,
+            "hba": 6,
+            "rot_bonds": 0,
+            "aromatic_rings": 2,
+            "aliphatic_rings": 0,
+            "heavy_atoms": 14,
+            "qed": 0.54,
+            "has_sulfonamide": False,
+            "has_amide": True,
+            "has_carboxylic_acid": False,
+            "has_basic_amine": False,
+            "has_halogen": False,
+            "has_heterocycle": True,
+            "has_structural_alert": False,
+        },
+    ),
+    (
+        "fluoxetine_like",
+        "CNCCC(Oc1ccc(C(F)(F)F)cc1)c1ccccc1",
+        {
+            "mw": 309.33,
+            "logp": 4.21,
+            "tpsa": 21.26,
+            "hbd": 1,
+            "hba": 2,
+            "rot_bonds": 6,
+            "aromatic_rings": 2,
+            "aliphatic_rings": 0,
+            "heavy_atoms": 22,
+            "qed": 0.78,
+            "has_sulfonamide": False,
+            "has_amide": False,
+            "has_carboxylic_acid": False,
+            "has_basic_amine": True,
+            "has_halogen": True,
+            "has_heterocycle": False,
+            "has_structural_alert": False,
+        },
+    ),
+    (
+        "naproxen_like",
+        "COc1ccc2cc(C(C)C(=O)O)ccc2c1",
+        {
+            "mw": 230.26,
+            "logp": 3.04,
+            "tpsa": 46.53,
+            "hbd": 1,
+            "hba": 2,
+            "rot_bonds": 3,
+            "aromatic_rings": 2,
+            "aliphatic_rings": 0,
+            "heavy_atoms": 17,
+            "qed": 0.86,
+            "has_sulfonamide": False,
+            "has_amide": False,
+            "has_carboxylic_acid": True,
+            "has_basic_amine": False,
+            "has_halogen": False,
+            "has_heterocycle": False,
+            "has_structural_alert": False,
+        },
+    ),
+    (
+        "diclofenac_like",
+        "O=C(O)Cc1ccccc1Nc1c(Cl)cccc1Cl",
+        {
+            "mw": 296.15,
+            "logp": 4.36,
+            "tpsa": 49.33,
+            "hbd": 2,
+            "hba": 2,
+            "rot_bonds": 4,
+            "aromatic_rings": 2,
+            "aliphatic_rings": 0,
+            "heavy_atoms": 19,
+            "qed": 0.87,
+            "has_sulfonamide": False,
+            "has_amide": False,
+            "has_carboxylic_acid": True,
+            "has_basic_amine": False,
+            "has_halogen": True,
+            "has_heterocycle": False,
+            "has_structural_alert": False,
+        },
+    ),
+    (
+        "omeprazole_like",
+        "COc1ccc2[nH]c(S(=O)Cc3ncc(C)c(OC)c3C)nc2c1",
+        {
+            "mw": 345.42,
+            "logp": 2.84,
+            "tpsa": 77.10,
+            "hbd": 1,
+            "hba": 5,
+            "rot_bonds": 5,
+            "aromatic_rings": 3,
+            "aliphatic_rings": 0,
+            "heavy_atoms": 24,
+            "qed": 0.77,
+            "has_sulfonamide": False,
+            "has_amide": False,
+            "has_carboxylic_acid": False,
+            "has_basic_amine": False,
+            "has_halogen": False,
+            "has_heterocycle": True,
+            "has_structural_alert": False,
+        },
+    ),
+    (
+        "atorvastatin_like",
+        "CC(C)c1c(C(=O)Nc2ccccc2)c(-c2ccccc2)c(-c2ccc(F)cc2)n1CCC(O)CC(O)CC(=O)O",
+        {
+            "mw": 558.65,
+            "logp": 6.31,
+            "tpsa": 111.79,
+            "hbd": 4,
+            "hba": 5,
+            "rot_bonds": 12,
+            "aromatic_rings": 4,
+            "aliphatic_rings": 0,
+            "heavy_atoms": 41,
+            "qed": 0.27,
+            "has_sulfonamide": False,
+            "has_amide": True,
+            "has_carboxylic_acid": True,
+            "has_basic_amine": False,
+            "has_halogen": True,
+            "has_heterocycle": True,
+            "has_structural_alert": False,
+        },
+    ),
+    (
+        "furosemide_like",
+        "NS(=O)(=O)c1cc(C(=O)O)c(NCc2ccco2)cc1Cl",
+        {
+            "mw": 330.75,
+            "logp": 1.89,
+            "tpsa": 122.63,
+            "hbd": 3,
+            "hba": 5,
+            "rot_bonds": 5,
+            "aromatic_rings": 2,
+            "aliphatic_rings": 0,
+            "heavy_atoms": 21,
+            "qed": 0.75,
+            "has_sulfonamide": True,
+            "has_amide": False,
+            "has_carboxylic_acid": True,
+            "has_basic_amine": False,
+            "has_halogen": True,
+            "has_heterocycle": True,
+            "has_structural_alert": False,
+        },
+    ),
+    (
+        "propranolol_like",
+        "CC(C)NCC(O)COc1cccc2ccccc12",
+        {
+            "mw": 259.35,
+            "logp": 2.58,
+            "tpsa": 41.49,
+            "hbd": 2,
+            "hba": 3,
+            "rot_bonds": 6,
+            "aromatic_rings": 2,
+            "aliphatic_rings": 0,
+            "heavy_atoms": 19,
+            "qed": 0.84,
+            "has_sulfonamide": False,
+            "has_amide": False,
+            "has_carboxylic_acid": False,
+            "has_basic_amine": True,
+            "has_halogen": False,
+            "has_heterocycle": False,
+            "has_structural_alert": False,
+        },
+    ),
+    (
+        "sitagliptin_like",
+        "N[C@@H](CC(=O)N1CCn2c(nnc2C(F)(F)F)C1)Cc1cc(F)c(F)cc1F",
+        {
+            "mw": 407.32,
+            "logp": 2.02,
+            "tpsa": 77.04,
+            "hbd": 1,
+            "hba": 5,
+            "rot_bonds": 4,
+            "aromatic_rings": 2,
+            "aliphatic_rings": 1,
+            "heavy_atoms": 28,
+            "qed": 0.78,
+            "has_sulfonamide": False,
+            "has_amide": True,
+            "has_carboxylic_acid": False,
+            "has_basic_amine": True,
+            "has_halogen": True,
+            "has_heterocycle": True,
+            "has_structural_alert": False,
+        },
+    ),
+    (
+        "losartan_like",
+        "CCCCc1nc(Cl)c(CO)n1Cc1ccc(-c2ccccc2-c2nn[nH]n2)cc1",
+        {
+            "mw": 422.92,
+            "logp": 4.02,
+            "tpsa": 92.51,
+            "hbd": 2,
+            "hba": 6,
+            "rot_bonds": 8,
+            "aromatic_rings": 4,
+            "aliphatic_rings": 0,
+            "heavy_atoms": 30,
+            "qed": 0.62,
+            "has_sulfonamide": False,
+            "has_amide": False,
+            "has_carboxylic_acid": False,
+            "has_basic_amine": False,
+            "has_halogen": True,
+            "has_heterocycle": True,
+            "has_structural_alert": False,
+        },
+    ),
+    (
+        "ciprofloxacin_like",
+        "O=C(O)c1cn(C2CC2)c2cc(N3CCNCC3)c(F)cc2c1=O",
+        {
+            "mw": 331.35,
+            "logp": 1.58,
+            "tpsa": 74.57,
+            "hbd": 2,
+            "hba": 6,
+            "rot_bonds": 3,
+            "aromatic_rings": 2,
+            "aliphatic_rings": 2,
+            "heavy_atoms": 24,
+            "qed": 0.89,
+            "has_sulfonamide": False,
+            "has_amide": True,
+            "has_carboxylic_acid": True,
+            "has_basic_amine": True,
+            "has_halogen": True,
+            "has_heterocycle": True,
+            "has_structural_alert": False,
+        },
+    ),
+    (
+        "venetoclax_frag",
+        "CC1(C)CCC(c2ccc(Cl)cc2)=C(CN2CCN(c3ccc(C(=O)NS(=O)(=O)c4ccc(NCC5CCOCC5)c([N+](=O)[O-])c4)c(Oc4cnc5[nH]ccc5c4)c3)CC2)C1",
+        {
+            "mw": 868.46,
+            "logp": 8.12,
+            "tpsa": 174.1,
+            "hbd": 3,
+            "hba": 11,
+            "rot_bonds": 14,
+            "aromatic_rings": 5,
+            "aliphatic_rings": 3,
+            "heavy_atoms": 61,
+            "qed": 0.12,
+            "has_sulfonamide": True,
+            "has_amide": True,
+            "has_carboxylic_acid": False,
+            "has_basic_amine": True,
+            "has_halogen": True,
+            "has_heterocycle": True,
+            "has_structural_alert": True,
+        },
+    ),
+    (
+        "ruxolitinib_like",
+        "N#CC[C@H](C1CCCC1)n1cc(-c2ncnc3[nH]ccc23)cn1",
+        {
+            "mw": 306.37,
+            "logp": 2.91,
+            "tpsa": 83.18,
+            "hbd": 1,
+            "hba": 5,
+            "rot_bonds": 4,
+            "aromatic_rings": 3,
+            "aliphatic_rings": 1,
+            "heavy_atoms": 23,
+            "qed": 0.81,
+            "has_sulfonamide": False,
+            "has_amide": False,
+            "has_carboxylic_acid": False,
+            "has_basic_amine": False,
+            "has_halogen": False,
+            "has_heterocycle": True,
+            "has_structural_alert": False,
+        },
+    ),
+    (
+        "baricitinib_like",
+        "CCS(=O)(=O)N1CC(CC#N)(n2cc(-c3ncnc4[nH]ccc34)cn2)C1",
+        {
+            "mw": 371.42,
+            "logp": 0.94,
+            "tpsa": 120.56,
+            "hbd": 1,
+            "hba": 7,
+            "rot_bonds": 5,
+            "aromatic_rings": 3,
+            "aliphatic_rings": 1,
+            "heavy_atoms": 26,
+            "qed": 0.74,
+            "has_sulfonamide": True,
+            "has_amide": False,
+            "has_carboxylic_acid": False,
+            "has_basic_amine": False,
+            "has_halogen": False,
+            "has_heterocycle": True,
+            "has_structural_alert": False,
+        },
+    ),
+    (
+        "lenalidomide_like",
+        "Nc1cccc2c1CN(C1CCC(=O)NC1=O)C2=O",
+        {
+            "mw": 259.27,
+            "logp": 0.25,
+            "tpsa": 92.50,
+            "hbd": 2,
+            "hba": 4,
+            "rot_bonds": 1,
+            "aromatic_rings": 1,
+            "aliphatic_rings": 2,
+            "heavy_atoms": 19,
+            "qed": 0.83,
+            "has_sulfonamide": False,
+            "has_amide": True,
+            "has_carboxylic_acid": False,
+            "has_basic_amine": True,
+            "has_halogen": False,
+            "has_heterocycle": True,
+            "has_structural_alert": False,
+        },
+    ),
+    (
+        "osimertinib_like",
+        "C=CC(=O)Nc1cc(Nc2nccc(-c3cn(C)c4ccccc34)n2)c(OC)cc1N(C)CCN(C)C",
+        {
+            "mw": 499.62,
+            "logp": 4.51,
+            "tpsa": 87.55,
+            "hbd": 2,
+            "hba": 7,
+            "rot_bonds": 10,
+            "aromatic_rings": 4,
+            "aliphatic_rings": 0,
+            "heavy_atoms": 37,
+            "qed": 0.34,
+            "has_sulfonamide": False,
+            "has_amide": True,
+            "has_carboxylic_acid": False,
+            "has_basic_amine": True,
+            "has_halogen": False,
+            "has_heterocycle": True,
+            "has_structural_alert": True,
+        },
+    ),
 )
 
 # Answer formats rotated across rows so the policy never memorizes a single extraction wrapper.
@@ -95,15 +625,15 @@ def load_molecule_pool_from_hf(
     require_rdkit: bool = False,
 ) -> list[dict[str, Any]]:
     """Stream real public SMILES directly from a HuggingFace dataset without downloading multi-GB shards."""
-    from datasets import load_dataset
-
     ds = load_dataset(dataset_id, split=split, streaming=True)
     candidate_cols = (smiles_column,) if smiles_column else ("smiles", "SMILES", "canonical_smiles", "text")
     pool: list[dict[str, Any]] = []
     for idx, row in enumerate(ds):
         if len(pool) >= max_molecules:
             break
-        smi = next((row[c] for c in candidate_cols if c and c in row and isinstance(row[c], str) and row[c].strip()), "")
+        smi = next(
+            (row[c] for c in candidate_cols if c and c in row and isinstance(row[c], str) and row[c].strip()), ""
+        )
         if not smi:
             continue
         desc = compute_rdkit_descriptors(smi) if HAS_RDKIT else None
@@ -192,7 +722,9 @@ def _cns_mpo_paid(logd: float, pka: float) -> float:
     return s_logd + s_pka
 
 
-def _build_ddb_structural_reasoning(rng: random.Random, pool: list[dict[str, Any]], idx: int, tag: str = "TR") -> dict[str, Any]:
+def _build_ddb_structural_reasoning(
+    rng: random.Random, pool: list[dict[str, Any]], idx: int, tag: str = "TR"
+) -> dict[str, Any]:
     """Hard v2: 18 candidates, piecewise 5-component CNS-MPO desirability, assay budget 10 (36 cells).
     Forces upper-bound pruning via free inspect_molecule descriptors before assaying top 5 finalists."""
     fmt_id, fmt_hint = _pick_format(rng)
@@ -279,7 +811,9 @@ def _build_ddb_structural_reasoning(rng: random.Random, pool: list[dict[str, Any
     }
 
 
-def _build_ddb_database_screening(rng: random.Random, pool: list[dict[str, Any]], idx: int, tag: str = "TR") -> dict[str, Any]:
+def _build_ddb_database_screening(
+    rng: random.Random, pool: list[dict[str, Any]], idx: int, tag: str = "TR"
+) -> dict[str, Any]:
     """Hard v2: 18 hits x 3 assays (54 cells), budget 12. 6 pass free structural filter -> sequential funnel:
     pIC50 (6 calls) -> 3 pass -> pIC50_hERG (3 calls) -> 2 pass -> cl_int (2 calls, total 11 <= 12)."""
     fmt_id, fmt_hint = _pick_format(rng)
@@ -374,7 +908,11 @@ def _build_ddb_database_screening(rng: random.Random, pool: list[dict[str, Any]]
         "answer_format": fmt_id,
         "grading_mode": "litmus",
         "workbench": json.dumps(wb),
-        "oracle_spec": {"winner": winner_id, "budget": 12, "survivor_scores": {k: round(v, 4) for k, v in survivor_scores.items()}},
+        "oracle_spec": {
+            "winner": winner_id,
+            "budget": 12,
+            "survivor_scores": {k: round(v, 4) for k, v in survivor_scores.items()},
+        },
     }
 
 
@@ -388,9 +926,7 @@ def _patent_blocks_compound(mol: dict[str, Any], pat: dict[str, Any], amend: dic
             expiry = min(expiry, year - 1)
         elif eff == "granted_active":
             status = "active_markush"
-        elif eff == "carve_out_halogen" and mol["has_halogen"]:
-            return False
-        elif eff == "carve_out_low_mw" and mol["mw"] <= 380.0:
+        elif eff == "carve_out_halogen" and mol["has_halogen"] or eff == "carve_out_low_mw" and mol["mw"] <= 380.0:
             return False
     if status != "active_markush" or expiry < year:
         return False
@@ -405,31 +941,95 @@ def _patent_blocks_compound(mol: dict[str, Any], pat: dict[str, Any], amend: dic
     return False
 
 
-def _build_ddb_patent_mining(rng: random.Random, pool: list[dict[str, Any]], idx: int, tag: str = "TR") -> dict[str, Any]:
+def _build_ddb_patent_mining(
+    rng: random.Random, pool: list[dict[str, Any]], idx: int, tag: str = "TR"
+) -> dict[str, Any]:
     """Hard v2: 16 candidates, 2 KB tables (patents + claim_amendments with conditional Markush clauses),
     2 assays (pIC50, cyp3a4) = 32 cells, budget 10. Exactly 5 FTO survivors -> 10 calls exact!"""
     fmt_id, fmt_hint = _pick_format(rng)
     cands = _sample_compounds(rng, pool, 16)
     campaign_year = 2026
     cores = [
-        "quinazoline", "indazole", "pyrazole", "benzimidazole",
-        "pyridopyrimidine", "aminothiazole", "pyrrolo_pyrimidine", "imidazo_pyridine",
+        "quinazoline",
+        "indazole",
+        "pyrazole",
+        "benzimidazole",
+        "pyridopyrimidine",
+        "aminothiazole",
+        "pyrrolo_pyrimidine",
+        "imidazo_pyridine",
     ]
     patents = [
-        {"patent_id": "WO2020-101", "claimed_core": cores[0], "status": "active_markush", "expiry_year": 2036, "scope_rule": "halogen_only"},
-        {"patent_id": "WO2021-202", "claimed_core": cores[1], "status": "active_markush", "expiry_year": 2035, "scope_rule": "mw_gt_380"},
-        {"patent_id": "WO2019-303", "claimed_core": cores[2], "status": "active_markush", "expiry_year": 2034, "scope_rule": "all_core"},
-        {"patent_id": "WO2022-404", "claimed_core": cores[3], "status": "pending", "expiry_year": 2039, "scope_rule": "all_core"},
-        {"patent_id": "WO2018-505", "claimed_core": cores[4], "status": "active_markush", "expiry_year": 2032, "scope_rule": "sulfonamide_only"},
-        {"patent_id": "WO2015-606", "claimed_core": cores[5], "status": "active_markush", "expiry_year": 2024, "scope_rule": "all_core"},
-        {"patent_id": "WO2023-707", "claimed_core": cores[6], "status": "active_markush", "expiry_year": 2038, "scope_rule": "halogen_only"},
-        {"patent_id": "WO2021-808", "claimed_core": cores[7], "status": "active_markush", "expiry_year": 2037, "scope_rule": "all_core"},
+        {
+            "patent_id": "WO2020-101",
+            "claimed_core": cores[0],
+            "status": "active_markush",
+            "expiry_year": 2036,
+            "scope_rule": "halogen_only",
+        },
+        {
+            "patent_id": "WO2021-202",
+            "claimed_core": cores[1],
+            "status": "active_markush",
+            "expiry_year": 2035,
+            "scope_rule": "mw_gt_380",
+        },
+        {
+            "patent_id": "WO2019-303",
+            "claimed_core": cores[2],
+            "status": "active_markush",
+            "expiry_year": 2034,
+            "scope_rule": "all_core",
+        },
+        {
+            "patent_id": "WO2022-404",
+            "claimed_core": cores[3],
+            "status": "pending",
+            "expiry_year": 2039,
+            "scope_rule": "all_core",
+        },
+        {
+            "patent_id": "WO2018-505",
+            "claimed_core": cores[4],
+            "status": "active_markush",
+            "expiry_year": 2032,
+            "scope_rule": "sulfonamide_only",
+        },
+        {
+            "patent_id": "WO2015-606",
+            "claimed_core": cores[5],
+            "status": "active_markush",
+            "expiry_year": 2024,
+            "scope_rule": "all_core",
+        },
+        {
+            "patent_id": "WO2023-707",
+            "claimed_core": cores[6],
+            "status": "active_markush",
+            "expiry_year": 2038,
+            "scope_rule": "halogen_only",
+        },
+        {
+            "patent_id": "WO2021-808",
+            "claimed_core": cores[7],
+            "status": "active_markush",
+            "expiry_year": 2037,
+            "scope_rule": "all_core",
+        },
     ]
     amendments = [
-        {"patent_id": "WO2019-303", "amendment_effect": "terminal_disclaimer_expired", "note": "Disclaimed; expired 2025"},
+        {
+            "patent_id": "WO2019-303",
+            "amendment_effect": "terminal_disclaimer_expired",
+            "note": "Disclaimed; expired 2025",
+        },
         {"patent_id": "WO2022-404", "amendment_effect": "granted_active", "note": "Granted 2025; now active_markush"},
         {"patent_id": "WO2023-707", "amendment_effect": "carve_out_halogen", "note": "Halogenated analogs carved out"},
-        {"patent_id": "WO2021-808", "amendment_effect": "carve_out_low_mw", "note": "Analogs with mw <= 380 carved out"},
+        {
+            "patent_id": "WO2021-808",
+            "amendment_effect": "carve_out_low_mw",
+            "note": "Analogs with mw <= 380 carved out",
+        },
     ]
     pat_by_core = {p["claimed_core"]: p for p in patents}
     amend_by_id = {a["patent_id"]: a for a in amendments}
@@ -437,19 +1037,19 @@ def _build_ddb_patent_mining(rng: random.Random, pool: list[dict[str, Any]], idx
     # Construct 5 guaranteed FTO survivors and 11 guaranteed blocked compounds.
     fto_specs = [
         (cores[0], 410.0, False, False),  # halogen_only -> unblocked!
-        (cores[1], 355.0, True, False),   # mw_gt_380 -> unblocked!
-        (cores[2], 425.0, True, True),    # terminal_disclaimer_expired -> unblocked!
-        (cores[6], 415.0, True, False),   # carve_out_halogen -> unblocked!
+        (cores[1], 355.0, True, False),  # mw_gt_380 -> unblocked!
+        (cores[2], 425.0, True, True),  # terminal_disclaimer_expired -> unblocked!
+        (cores[6], 415.0, True, False),  # carve_out_halogen -> unblocked!
         (cores[7], 362.0, False, False),  # carve_out_low_mw -> unblocked!
     ]
     blocked_specs = [
-        (cores[0], 395.0, True, False),   # halogen_only blocks
+        (cores[0], 395.0, True, False),  # halogen_only blocks
         (cores[0], 340.0, True, False),
         (cores[1], 420.0, False, False),  # mw_gt_380 blocks
         (cores[1], 445.0, False, False),
         (cores[3], 350.0, False, False),  # granted_active blocks!
         (cores[3], 410.0, True, False),
-        (cores[4], 370.0, False, True),   # sulfonamide_only blocks
+        (cores[4], 370.0, False, True),  # sulfonamide_only blocks
         (cores[4], 430.0, True, True),
         (cores[7], 418.0, False, False),  # mw > 380 still blocked
         (cores[7], 455.0, True, False),
@@ -501,7 +1101,12 @@ def _build_ddb_patent_mining(rng: random.Random, pool: list[dict[str, Any]], idx
 
     rng.shuffle(patents)
     rng.shuffle(amendments)
-    wb = {"molecules": molecules, "assays": assays, "assay_budget": 10, "kb": {"patents": patents, "claim_amendments": amendments}}
+    wb = {
+        "molecules": molecules,
+        "assays": assays,
+        "assay_budget": 10,
+        "kb": {"patents": patents, "claim_amendments": amendments},
+    }
     prompt = (
         f"Conduct freedom-to-operate (FTO) triage for campaign year {campaign_year} across 16 candidates "
         f"(PAT_01..PAT_16, docket {tag}-{idx:05d}) under a 10-call query_assay budget (32 assay cells exist).\n"
@@ -528,14 +1133,37 @@ def _build_ddb_patent_mining(rng: random.Random, pool: list[dict[str, Any]], idx
     }
 
 
-def _build_ddb_target_id_genetics(rng: random.Random, pool: list[dict[str, Any]], idx: int, tag: str = "TR") -> dict[str, Any]:
+def _build_ddb_target_id_genetics(
+    rng: random.Random, pool: list[dict[str, Any]], idx: int, tag: str = "TR"
+) -> dict[str, Any]:
     """Hard v2: 20 genes across 3 KB tables (gwas_loci by Ensembl ID, crispr_depmap by symbol, safety_expression
     carrying crosswalk + tissue TPM). 5 pass all 6 hard gates; exact composite Target Priority Index breaks ties."""
     fmt_id, fmt_hint = _pick_format(rng)
     all_genes = [
-        "TYK2", "IRAK4", "BTK", "SYK", "RIPK1", "LRRK2", "NLRP3", "USP7",
-        "MALT1", "HPK1", "DGKA", "STING1", "cGAS", "SHP2", "WEE1", "PKMYT1",
-        "MAT2A", "PRMT5", "WRN", "KAT6A", "BCL6", "IRAK1", "TNIK", "MAP4K1",
+        "TYK2",
+        "IRAK4",
+        "BTK",
+        "SYK",
+        "RIPK1",
+        "LRRK2",
+        "NLRP3",
+        "USP7",
+        "MALT1",
+        "HPK1",
+        "DGKA",
+        "STING1",
+        "cGAS",
+        "SHP2",
+        "WEE1",
+        "PKMYT1",
+        "MAT2A",
+        "PRMT5",
+        "WRN",
+        "KAT6A",
+        "BCL6",
+        "IRAK1",
+        "TNIK",
+        "MAP4K1",
     ]
     picked = rng.sample(all_genes, 20)
     ensembl_ids = [f"ENSG00000{110000 + i * 137 + rng.randint(1, 50)}" for i in range(20)]
@@ -607,9 +1235,24 @@ def _build_ddb_target_id_genetics(rng: random.Random, pool: list[dict[str, Any]]
         if role == "winner" or role.startswith("surv"):
             surv_scores[gene] = tpi
 
-        gwas_rows.append({"ensembl_id": ensg, "gwas_neg_log10_p": gwas, "tractable_pocket": tract_ok, "tractability_score": tract_score})
+        gwas_rows.append(
+            {
+                "ensembl_id": ensg,
+                "gwas_neg_log10_p": gwas,
+                "tractable_pocket": tract_ok,
+                "tractability_score": tract_score,
+            }
+        )
         crispr_rows.append({"gene_symbol": gene, "crispr_chronos": chronos})
-        safety_rows.append({"ensembl_id": ensg, "gene_symbol": gene, "cardiac_tpm": cardiac, "hepatic_tpm": hepatic, "essential_toxic_ko": tox})
+        safety_rows.append(
+            {
+                "ensembl_id": ensg,
+                "gene_symbol": gene,
+                "cardiac_tpm": cardiac,
+                "hepatic_tpm": hepatic,
+                "essential_toxic_ko": tox,
+            }
+        )
 
     # Ensure winner strictly leads all other survivors by >= 0.025
     best_other = max(v for g, v in surv_scores.items() if g != winner)
@@ -655,7 +1298,9 @@ def _build_ddb_target_id_genetics(rng: random.Random, pool: list[dict[str, Any]]
     }
 
 
-def _build_ddb_cheminformatics(rng: random.Random, pool: list[dict[str, Any]], idx: int, tag: str = "TR") -> dict[str, Any]:
+def _build_ddb_cheminformatics(
+    rng: random.Random, pool: list[dict[str, Any]], idx: int, tag: str = "TR"
+) -> dict[str, Any]:
     """Hard v2: 16 compounds x 3 assays (48 cells), budget 12. 6 pass free structural filter -> funnel:
     pIC50 (6 calls) -> compute LE >= 0.30 (4 pass) -> logD (4 calls) -> compute LLE >= 4.2 & LELP <= 9.0 (2 pass) ->
     cl_int (2 calls, total 12!) -> maximize LLE - 0.05 * cl_int."""
@@ -708,7 +1353,7 @@ def _build_ddb_cheminformatics(rng: random.Random, pool: list[dict[str, Any]], i
             if logd / le <= 9.05:
                 heavy = 30
                 pic50 = 7.20  # LE = 0.3288
-                logd = 3.00   # LLE = 4.20, LELP = 9.12
+                logd = 3.00  # LLE = 4.20, LELP = 9.12
             assays[mid] = {"pIC50": pic50, "logD": logd, "cl_int": 9.0}
         elif role == "runner":
             heavy = rng.randint(22, 26)
@@ -761,7 +1406,9 @@ def _build_ddb_cheminformatics(rng: random.Random, pool: list[dict[str, Any]], i
     }
 
 
-def _build_ddb_molecular_biology(rng: random.Random, pool: list[dict[str, Any]], idx: int, tag: str = "TR") -> dict[str, Any]:
+def _build_ddb_molecular_biology(
+    rng: random.Random, pool: list[dict[str, Any]], idx: int, tag: str = "TR"
+) -> dict[str, Any]:
     """Hard v2: 16 double mutants across 2 KB tables (single_mutants + epistasis_pairs) + Tm_C assay (budget 8).
     Must combine additive + non-additive epistasis to identify 5-6 qualifying double mutants, then assay Tm_C."""
     fmt_id, fmt_hint = _pick_format(rng)
@@ -782,7 +1429,12 @@ def _build_ddb_molecular_biology(rng: random.Random, pool: list[dict[str, Any]],
     # Build 16 distinct double-mutant pairs
     all_pairs = [(singles[i]["mutation"], singles[j]["mutation"]) for i in range(8) for j in range(i + 1, 8)]
     chosen_pairs = rng.sample(all_pairs, 16)
-    roles = ["winner", "surv_cool", "surv_tm_fail1", "surv_tm_fail2", "surv_weaker"] + ["fail_epi_bind"] * 4 + ["fail_epi_fold"] * 4 + ["fail_expr"] * 3
+    roles = (
+        ["winner", "surv_cool", "surv_tm_fail1", "surv_tm_fail2", "surv_weaker"]
+        + ["fail_epi_bind"] * 4
+        + ["fail_epi_fold"] * 4
+        + ["fail_expr"] * 3
+    )
     rng.shuffle(roles)
 
     molecules: dict[str, Any] = {}
@@ -807,19 +1459,43 @@ def _build_ddb_molecular_biology(rng: random.Random, pool: list[dict[str, Any]],
             expr_factor = round(min(0.68 / max(expr, 0.01), 0.72), 2)
             epi_bind = round(min(-2.8 - add_bind, -0.4), 2)
             epi_fold = round(min(-0.5 - add_fold, -0.2), 2)
-            epistasis_pairs.append({"mut_a": ma, "mut_b": mb, "ddg_bind_epistasis": epi_bind, "ddg_fold_epistasis": epi_fold, "expression_factor": expr_factor})
+            epistasis_pairs.append(
+                {
+                    "mut_a": ma,
+                    "mut_b": mb,
+                    "ddg_bind_epistasis": epi_bind,
+                    "ddg_fold_epistasis": epi_fold,
+                    "expression_factor": expr_factor,
+                }
+            )
             tm_c = 70.5
         elif role == "fail_epi_bind":
             # Looks great additively, but positive epistasis kills binding (> -1.8)
             epi_bind = round(max(0.45, -1.45 - add_bind), 2)
             epi_fold = round(min(-0.3 - add_fold, 0.0), 2)
-            epistasis_pairs.append({"mut_a": ma, "mut_b": mb, "ddg_bind_epistasis": epi_bind, "ddg_fold_epistasis": epi_fold, "expression_factor": 1.0})
+            epistasis_pairs.append(
+                {
+                    "mut_a": ma,
+                    "mut_b": mb,
+                    "ddg_bind_epistasis": epi_bind,
+                    "ddg_fold_epistasis": epi_fold,
+                    "expression_factor": 1.0,
+                }
+            )
             tm_c = 69.0
         elif role == "fail_epi_fold":
             # Looks great additively, but positive folding epistasis destabilizes (> 0.2)
             epi_bind = round(min(-2.7 - add_bind, -0.4), 2)
             epi_fold = round(max(0.65, 0.75 - add_fold), 2)
-            epistasis_pairs.append({"mut_a": ma, "mut_b": mb, "ddg_bind_epistasis": epi_bind, "ddg_fold_epistasis": epi_fold, "expression_factor": 1.0})
+            epistasis_pairs.append(
+                {
+                    "mut_a": ma,
+                    "mut_b": mb,
+                    "ddg_bind_epistasis": epi_bind,
+                    "ddg_fold_epistasis": epi_fold,
+                    "expression_factor": 1.0,
+                }
+            )
             tm_c = 71.0
         else:
             # Passing free gates (5 total -> fits cleanly in assay_budget=8!)
@@ -839,7 +1515,15 @@ def _build_ddb_molecular_biology(rng: random.Random, pool: list[dict[str, Any]],
                 # Best binding of all, but fails Tm_C < 62.0!
                 epi_bind = round(-3.35 - add_bind - rng.uniform(0.1, 0.3), 2)
                 tm_c = round(rng.uniform(54.0, 60.2), 1)
-            epistasis_pairs.append({"mut_a": ma, "mut_b": mb, "ddg_bind_epistasis": epi_bind, "ddg_fold_epistasis": epi_fold, "expression_factor": expr_factor})
+            epistasis_pairs.append(
+                {
+                    "mut_a": ma,
+                    "mut_b": mb,
+                    "ddg_bind_epistasis": epi_bind,
+                    "ddg_fold_epistasis": epi_fold,
+                    "expression_factor": expr_factor,
+                }
+            )
             eval_bind[vid] = round(add_bind + epi_bind, 3)
 
         molecules[vid] = {"mut_a": ma, "mut_b": mb}
@@ -847,7 +1531,12 @@ def _build_ddb_molecular_biology(rng: random.Random, pool: list[dict[str, Any]],
 
     rng.shuffle(singles)
     rng.shuffle(epistasis_pairs)
-    wb = {"molecules": molecules, "assays": assays, "assay_budget": 8, "kb": {"single_mutants": singles, "epistasis_pairs": epistasis_pairs}}
+    wb = {
+        "molecules": molecules,
+        "assays": assays,
+        "assay_budget": 8,
+        "kb": {"single_mutants": singles, "epistasis_pairs": epistasis_pairs},
+    }
     prompt = (
         f"Evaluate 16 double-mutant enzyme variants (DM_01..DM_16, library {tag}-{idx:05d}) using `inspect_molecule`, two KB "
         "tables (`single_mutants` and `epistasis_pairs`), and thermal stability assay `Tm_C` (strict budget: 8 calls).\n"
@@ -873,7 +1562,9 @@ def _build_ddb_molecular_biology(rng: random.Random, pool: list[dict[str, Any]],
     }
 
 
-def _build_ddb_sar_affinity_ranking(rng: random.Random, pool: list[dict[str, Any]], idx: int, tag: str = "TR") -> dict[str, Any]:
+def _build_ddb_sar_affinity_ranking(
+    rng: random.Random, pool: list[dict[str, Any]], idx: int, tag: str = "TR"
+) -> dict[str, Any]:
     """Hard v2: 16 analogs x 3 assays (48 cells), budget 14. 7 pass free filter -> pIC50_on_target (7 calls, 4 pass)
     -> pIC50_off1 (4 calls, 3 pass) -> pIC50_off2 (3 calls, total 14!) -> maximize min(on-off1, on-off2)."""
     fmt_id, fmt_hint = _pick_format(rng)
@@ -906,10 +1597,18 @@ def _build_ddb_sar_affinity_ranking(rng: random.Random, pool: list[dict[str, Any
             assays[mid] = {"pIC50_on_target": on, "pIC50_off1": 4.8, "pIC50_off2": 4.9}
         elif role == "fail_off1":
             on = round(rng.uniform(7.8, 8.4), 2)
-            assays[mid] = {"pIC50_on_target": on, "pIC50_off1": round(on - rng.uniform(1.1, 1.85), 2), "pIC50_off2": 5.0}
+            assays[mid] = {
+                "pIC50_on_target": on,
+                "pIC50_off1": round(on - rng.uniform(1.1, 1.85), 2),
+                "pIC50_off2": 5.0,
+            }
         elif role == "fail_off2":
             on = round(rng.uniform(7.8, 8.5), 2)
-            assays[mid] = {"pIC50_on_target": on, "pIC50_off1": round(on - 2.6, 2), "pIC50_off2": round(on - rng.uniform(1.0, 1.65), 2)}
+            assays[mid] = {
+                "pIC50_on_target": on,
+                "pIC50_off1": round(on - 2.6, 2),
+                "pIC50_off2": round(on - rng.uniform(1.0, 1.65), 2),
+            }
         elif role == "runner":
             on = round(rng.uniform(7.8, 8.2), 2)
             off1 = round(on - rng.uniform(2.10, 2.35), 2)
@@ -950,19 +1649,56 @@ def _build_ddb_sar_affinity_ranking(rng: random.Random, pool: list[dict[str, Any
     }
 
 
-def _build_smdd_type1_pharmacophore_2d(rng: random.Random, pool: list[dict[str, Any]], idx: int, tag: str = "TR") -> dict[str, Any]:
+def _build_smdd_type1_pharmacophore_2d(
+    rng: random.Random, pool: list[dict[str, Any]], idx: int, tag: str = "TR"
+) -> dict[str, Any]:
     """Hard v2: 10 richer 2D pharmacophore induction rules (disjunctions, negations, derived ratios), 20 train / 16 test."""
     rule_specs = [
-        ("hbd >= 1 and aromatic_rings >= 2 and (tpsa / mw) <= 0.24", lambda f: f["hbd"] >= 1 and f["aromatic_rings"] >= 2 and (f["tpsa"] / max(f["mw"], 1.0)) <= 0.24),
-        ("(has_sulfonamide or has_amide) and hba >= 4 and logp <= 3.6", lambda f: (bool(f["has_sulfonamide"]) or bool(f["has_amide"])) and f["hba"] >= 4 and f["logp"] <= 3.6),
-        ("has_halogen and aromatic_rings >= 2 and (logp - 0.5 * hbd) >= 1.8", lambda f: bool(f["has_halogen"]) and f["aromatic_rings"] >= 2 and (f["logp"] - 0.5 * f["hbd"]) >= 1.8),
-        ("has_heterocycle and not has_sulfonamide and hba >= 4 and mw <= 440", lambda f: bool(f["has_heterocycle"]) and not bool(f["has_sulfonamide"]) and f["hba"] >= 4 and f["mw"] <= 440),
-        ("(hbd + hba) >= 6 and (hbd + hba) <= 10 and rot_bonds <= 7 and aromatic_rings >= 2", lambda f: 6 <= (f["hbd"] + f["hba"]) <= 10 and f["rot_bonds"] <= 7 and f["aromatic_rings"] >= 2),
-        ("has_amide and (has_halogen or has_heterocycle) and tpsa >= 55 and tpsa <= 115", lambda f: bool(f["has_amide"]) and (bool(f["has_halogen"]) or bool(f["has_heterocycle"])) and 55 <= f["tpsa"] <= 115),
-        ("aromatic_rings >= 2 and rot_bonds <= 6 and logp >= 1.5 and logp <= 4.2 and hbd >= 1", lambda f: f["aromatic_rings"] >= 2 and f["rot_bonds"] <= 6 and 1.5 <= f["logp"] <= 4.2 and f["hbd"] >= 1),
-        ("(has_heterocycle and hbd >= 1) and ((mw <= 380) or (tpsa <= 85))", lambda f: bool(f["has_heterocycle"]) and f["hbd"] >= 1 and (f["mw"] <= 380 or f["tpsa"] <= 85)),
-        ("hba >= 3 and hba <= 7 and (mw / max(hba, 1)) <= 95 and not has_halogen", lambda f: 3 <= f["hba"] <= 7 and (f["mw"] / max(f["hba"], 1)) <= 95 and not bool(f["has_halogen"])),
-        ("(has_halogen or has_sulfonamide) and hbd >= 1 and hbd <= 3 and mw <= 460", lambda f: (bool(f["has_halogen"]) or bool(f["has_sulfonamide"])) and 1 <= f["hbd"] <= 3 and f["mw"] <= 460),
+        (
+            "hbd >= 1 and aromatic_rings >= 2 and (tpsa / mw) <= 0.24",
+            lambda f: f["hbd"] >= 1 and f["aromatic_rings"] >= 2 and (f["tpsa"] / max(f["mw"], 1.0)) <= 0.24,
+        ),
+        (
+            "(has_sulfonamide or has_amide) and hba >= 4 and logp <= 3.6",
+            lambda f: (bool(f["has_sulfonamide"]) or bool(f["has_amide"])) and f["hba"] >= 4 and f["logp"] <= 3.6,
+        ),
+        (
+            "has_halogen and aromatic_rings >= 2 and (logp - 0.5 * hbd) >= 1.8",
+            lambda f: bool(f["has_halogen"]) and f["aromatic_rings"] >= 2 and (f["logp"] - 0.5 * f["hbd"]) >= 1.8,
+        ),
+        (
+            "has_heterocycle and not has_sulfonamide and hba >= 4 and mw <= 440",
+            lambda f: bool(f["has_heterocycle"])
+            and not bool(f["has_sulfonamide"])
+            and f["hba"] >= 4
+            and f["mw"] <= 440,
+        ),
+        (
+            "(hbd + hba) >= 6 and (hbd + hba) <= 10 and rot_bonds <= 7 and aromatic_rings >= 2",
+            lambda f: 6 <= (f["hbd"] + f["hba"]) <= 10 and f["rot_bonds"] <= 7 and f["aromatic_rings"] >= 2,
+        ),
+        (
+            "has_amide and (has_halogen or has_heterocycle) and tpsa >= 55 and tpsa <= 115",
+            lambda f: bool(f["has_amide"])
+            and (bool(f["has_halogen"]) or bool(f["has_heterocycle"]))
+            and 55 <= f["tpsa"] <= 115,
+        ),
+        (
+            "aromatic_rings >= 2 and rot_bonds <= 6 and logp >= 1.5 and logp <= 4.2 and hbd >= 1",
+            lambda f: f["aromatic_rings"] >= 2 and f["rot_bonds"] <= 6 and 1.5 <= f["logp"] <= 4.2 and f["hbd"] >= 1,
+        ),
+        (
+            "(has_heterocycle and hbd >= 1) and ((mw <= 380) or (tpsa <= 85))",
+            lambda f: bool(f["has_heterocycle"]) and f["hbd"] >= 1 and (f["mw"] <= 380 or f["tpsa"] <= 85),
+        ),
+        (
+            "hba >= 3 and hba <= 7 and (mw / max(hba, 1)) <= 95 and not has_halogen",
+            lambda f: 3 <= f["hba"] <= 7 and (f["mw"] / max(f["hba"], 1)) <= 95 and not bool(f["has_halogen"]),
+        ),
+        (
+            "(has_halogen or has_sulfonamide) and hbd >= 1 and hbd <= 3 and mw <= 460",
+            lambda f: (bool(f["has_halogen"]) or bool(f["has_sulfonamide"])) and 1 <= f["hbd"] <= 3 and f["mw"] <= 460,
+        ),
     ]
     rule_desc, rule_fn = rng.choice(rule_specs)
 
@@ -977,17 +1713,25 @@ def _build_smdd_type1_pharmacophore_2d(rng: random.Random, pool: list[dict[str, 
                 "hba": max(1, int(base["hba"]) + rng.choice([-2, -1, 0, 1, 2])),
                 "rot_bonds": max(0, int(base["rot_bonds"]) + rng.choice([-2, -1, 0, 1, 2])),
                 "aromatic_rings": max(0, int(base["aromatic_rings"]) + rng.choice([-1, 0, 0, 1])),
-                "has_heterocycle": bool(base["has_heterocycle"]) if rng.random() > 0.35 else not bool(base["has_heterocycle"]),
+                "has_heterocycle": bool(base["has_heterocycle"])
+                if rng.random() > 0.35
+                else not bool(base["has_heterocycle"]),
                 "has_halogen": bool(base["has_halogen"]) if rng.random() > 0.35 else not bool(base["has_halogen"]),
                 "has_amide": bool(base["has_amide"]) if rng.random() > 0.35 else not bool(base["has_amide"]),
-                "has_sulfonamide": bool(base["has_sulfonamide"]) if rng.random() > 0.35 else not bool(base["has_sulfonamide"]),
+                "has_sulfonamide": bool(base["has_sulfonamide"])
+                if rng.random() > 0.35
+                else not bool(base["has_sulfonamide"]),
             }
             if bool(rule_fn(feat)) == active:
                 return {"id": tag, "smiles": base["smiles"], "active": active, "features": feat}
         raise RuntimeError(f"Failed to sample molecule matching active={active} for rule={rule_desc}")
 
-    train_mols = [_make_feature_mol(f"TR_A{i}", True) for i in range(10)] + [_make_feature_mol(f"TR_I{i}", False) for i in range(10)]
-    test_mols = [_make_feature_mol(f"TE_A{i}", True) for i in range(8)] + [_make_feature_mol(f"TE_I{i}", False) for i in range(8)]
+    train_mols = [_make_feature_mol(f"TR_A{i}", True) for i in range(10)] + [
+        _make_feature_mol(f"TR_I{i}", False) for i in range(10)
+    ]
+    test_mols = [_make_feature_mol(f"TE_A{i}", True) for i in range(8)] + [
+        _make_feature_mol(f"TE_I{i}", False) for i in range(8)
+    ]
     rng.shuffle(train_mols)
     rng.shuffle(test_mols)
 
@@ -1016,7 +1760,9 @@ def _build_smdd_type1_pharmacophore_2d(rng: random.Random, pool: list[dict[str, 
     }
 
 
-def _build_smdd_type2_interaction_points_3d(rng: random.Random, pool: list[dict[str, Any]], idx: int, tag: str = "TR") -> dict[str, Any]:
+def _build_smdd_type2_interaction_points_3d(
+    rng: random.Random, pool: list[dict[str, Any]], idx: int, tag: str = "TR"
+) -> dict[str, Any]:
     """Hard v2: 4 conserved interaction sites + 8 distractors (Rim/Solvent/Allosteric).
     Uses non-axis-aligned unnormalized 3D direction vectors: P = anchor_xyz + d * (v / ||v||), tol = 0.75 A."""
     cx, cy, cz = round(rng.uniform(-25, 45), 2), round(rng.uniform(-25, 45), 2), round(rng.uniform(-25, 45), 2)
@@ -1058,7 +1804,16 @@ def _build_smdd_type2_interaction_points_3d(rng: random.Random, pool: list[dict[
         )
 
     # 8 distractors: Rim, Solvent, and Allosteric residues (including plausible coordinates!)
-    distractor_regions = ["rim", "rim", "rim", "solvent_exposed", "solvent_exposed", "allosteric_cryptic", "allosteric_cryptic", "rim"]
+    distractor_regions = [
+        "rim",
+        "rim",
+        "rim",
+        "solvent_exposed",
+        "solvent_exposed",
+        "allosteric_cryptic",
+        "allosteric_cryptic",
+        "rim",
+    ]
     for d, reg in enumerate(distractor_regions):
         residues.append(
             {
@@ -1066,8 +1821,16 @@ def _build_smdd_type2_interaction_points_3d(rng: random.Random, pool: list[dict[
                 "site_region": reg,
                 "pocket_role": "NonConserved" if reg != "allosteric_cryptic" else "Acceptor",
                 "conserved_ligand_contact": "None" if reg != "allosteric_cryptic" else "Donor",
-                "anchor_xyz": [round(cx + rng.uniform(-10, 10), 2), round(cy + rng.uniform(-10, 10), 2), round(cz + rng.uniform(-10, 10), 2)],
-                "direction_vec": [round(rng.uniform(-3, 3), 2), round(rng.uniform(-3, 3), 2), round(rng.uniform(-3, 3), 2)],
+                "anchor_xyz": [
+                    round(cx + rng.uniform(-10, 10), 2),
+                    round(cy + rng.uniform(-10, 10), 2),
+                    round(cz + rng.uniform(-10, 10), 2),
+                ],
+                "direction_vec": [
+                    round(rng.uniform(-3, 3), 2),
+                    round(rng.uniform(-3, 3), 2),
+                    round(rng.uniform(-3, 3), 2),
+                ],
                 "ideal_contact_dist_A": 3.0 if reg == "allosteric_cryptic" else None,
             }
         )
@@ -1096,7 +1859,9 @@ def _build_smdd_type2_interaction_points_3d(rng: random.Random, pool: list[dict[
     }
 
 
-def _build_smdd_type3_scaffold_hopping(rng: random.Random, pool: list[dict[str, Any]], idx: int, tag: str = "TR") -> dict[str, Any]:
+def _build_smdd_type3_scaffold_hopping(
+    rng: random.Random, pool: list[dict[str, Any]], idx: int, tag: str = "TR"
+) -> dict[str, Any]:
     """Hard v2: 16 candidates x 3 assays (48 cells), budget 12. 6 pass free novelty+MW gates -> funnel:
     binding_prob (6 calls, 3 pass) -> interactions_preserved (3 calls, 3 pass) -> cyp_inhibition (3 calls, total 12!)
     -> 2 qualify, maximize Novelty-Weighted Potency = binding_prob * (1 - scaffold_similarity)."""
@@ -1141,17 +1906,29 @@ def _build_smdd_type3_scaffold_hopping(rng: random.Random, pool: list[dict[str, 
             }
         elif role == "fail_cyp":
             scaf = round(rng.uniform(0.14, 0.25), 3)
-            assays[mid] = {"binding_prob": round(rng.uniform(0.84, 0.93), 2), "interactions_preserved": True, "cyp_inhibition": round(rng.uniform(0.45, 0.75), 2)}
+            assays[mid] = {
+                "binding_prob": round(rng.uniform(0.84, 0.93), 2),
+                "interactions_preserved": True,
+                "cyp_inhibition": round(rng.uniform(0.45, 0.75), 2),
+            }
         elif role == "runner":
             scaf = round(rng.uniform(0.38, 0.54), 3)
             bp = round(rng.uniform(0.75, 0.84), 2)
-            assays[mid] = {"binding_prob": bp, "interactions_preserved": True, "cyp_inhibition": round(rng.uniform(0.15, 0.32), 2)}
+            assays[mid] = {
+                "binding_prob": bp,
+                "interactions_preserved": True,
+                "cyp_inhibition": round(rng.uniform(0.15, 0.32), 2),
+            }
             surv_scores[mid] = bp * (1.0 - scaf)
         else:
             winner_id = mid
             scaf = round(rng.uniform(0.15, 0.28), 3)
             bp = round(rng.uniform(0.82, 0.93), 2)
-            assays[mid] = {"binding_prob": bp, "interactions_preserved": True, "cyp_inhibition": round(rng.uniform(0.10, 0.28), 2)}
+            assays[mid] = {
+                "binding_prob": bp,
+                "interactions_preserved": True,
+                "cyp_inhibition": round(rng.uniform(0.10, 0.28), 2),
+            }
             surv_scores[mid] = bp * (1.0 - scaf)
 
         molecules[mid] = {
@@ -1189,7 +1966,9 @@ def _build_smdd_type3_scaffold_hopping(rng: random.Random, pool: list[dict[str, 
     }
 
 
-def _build_smdd_type4_lead_optimization(rng: random.Random, pool: list[dict[str, Any]], idx: int, tag: str = "TR") -> dict[str, Any]:
+def _build_smdd_type4_lead_optimization(
+    rng: random.Random, pool: list[dict[str, Any]], idx: int, tag: str = "TR"
+) -> dict[str, Any]:
     """Hard v2 (builds directly on v1's 84.7%-kept design): 12 analogs x 5 assays (60 cells), budget 20.
     4 fail free drug-likeness -> 8 analogs triaged sequentially across 5 assays -> 2 qualify, pick largest cyp3a4 drop."""
     fmt_id, fmt_hint = _pick_format(rng)
@@ -1212,14 +1991,28 @@ def _build_smdd_type4_lead_optimization(rng: random.Random, pool: list[dict[str,
         }
     }
     assays: dict[str, dict[str, Any]] = {
-        "REF_LEAD": {"cyp3a4": base_cyp, "binding_affinity": base_aff, "herg": base_herg, "tanimoto": 1.0, "binding_prob": 0.88}
+        "REF_LEAD": {
+            "cyp3a4": base_cyp,
+            "binding_affinity": base_aff,
+            "herg": base_herg,
+            "tanimoto": 1.0,
+            "binding_prob": 0.88,
+        }
     }
 
     roles = [
-        "winner", "runner",
-        "fail_cyp1", "fail_cyp2", "fail_cyp3",
-        "fail_aff", "fail_herg", "fail_tan",
-        "fail_mw", "fail_tpsa", "fail_sa", "fail_pains",
+        "winner",
+        "runner",
+        "fail_cyp1",
+        "fail_cyp2",
+        "fail_cyp3",
+        "fail_aff",
+        "fail_herg",
+        "fail_tan",
+        "fail_mw",
+        "fail_tpsa",
+        "fail_sa",
+        "fail_pains",
     ]
     rng.shuffle(roles)
     winner_id = ""
@@ -1233,16 +2026,40 @@ def _build_smdd_type4_lead_optimization(rng: random.Random, pool: list[dict[str,
 
         if role == "fail_mw":
             mw = round(rng.uniform(575.0, 660.0), 1)
-            assays[mid] = {"cyp3a4": round(base_cyp - 0.35, 2), "binding_affinity": base_aff, "herg": base_herg, "tanimoto": 0.82, "binding_prob": 0.90}
+            assays[mid] = {
+                "cyp3a4": round(base_cyp - 0.35, 2),
+                "binding_affinity": base_aff,
+                "herg": base_herg,
+                "tanimoto": 0.82,
+                "binding_prob": 0.90,
+            }
         elif role == "fail_tpsa":
             tpsa = round(rng.uniform(136.0, 170.0), 1)
-            assays[mid] = {"cyp3a4": round(base_cyp - 0.34, 2), "binding_affinity": base_aff, "herg": base_herg, "tanimoto": 0.81, "binding_prob": 0.89}
+            assays[mid] = {
+                "cyp3a4": round(base_cyp - 0.34, 2),
+                "binding_affinity": base_aff,
+                "herg": base_herg,
+                "tanimoto": 0.81,
+                "binding_prob": 0.89,
+            }
         elif role == "fail_sa":
             sa = round(rng.uniform(4.4, 5.8), 2)
-            assays[mid] = {"cyp3a4": round(base_cyp - 0.33, 2), "binding_affinity": base_aff, "herg": base_herg, "tanimoto": 0.83, "binding_prob": 0.88}
+            assays[mid] = {
+                "cyp3a4": round(base_cyp - 0.33, 2),
+                "binding_affinity": base_aff,
+                "herg": base_herg,
+                "tanimoto": 0.83,
+                "binding_prob": 0.88,
+            }
         elif role == "fail_pains":
             pains = False
-            assays[mid] = {"cyp3a4": round(base_cyp - 0.36, 2), "binding_affinity": base_aff, "herg": base_herg, "tanimoto": 0.84, "binding_prob": 0.91}
+            assays[mid] = {
+                "cyp3a4": round(base_cyp - 0.36, 2),
+                "binding_affinity": base_aff,
+                "herg": base_herg,
+                "tanimoto": 0.84,
+                "binding_prob": 0.91,
+            }
         elif role.startswith("fail_cyp"):
             assays[mid] = {
                 "cyp3a4": round(base_cyp - rng.uniform(0.01, 0.07), 2),
@@ -1334,7 +2151,9 @@ def _build_smdd_type4_lead_optimization(rng: random.Random, pool: list[dict[str,
     }
 
 
-def _build_smdd_type5_fragment_assembly(rng: random.Random, pool: list[dict[str, Any]], idx: int, tag: str = "TR") -> dict[str, Any]:
+def _build_smdd_type5_fragment_assembly(
+    rng: random.Random, pool: list[dict[str, Any]], idx: int, tag: str = "TR"
+) -> dict[str, Any]:
     """Hard v2: Non-axis-aligned 3D exit vectors, 16 assemblies x 3 assays (48 cells), budget 11.
     No pre-computed boolean: must check matched_substructures contains BOTH cores + steric_clash_score <= 0.15
     + linker_span_A within 0.6 A of true 3D Euclidean distance -> 5 pass -> rmsd (5) -> bp (3) -> affinity (2-3)."""
@@ -1442,7 +2261,11 @@ def _build_smdd_type5_fragment_assembly(rng: random.Random, pool: list[dict[str,
         "answer_format": fmt_id,
         "grading_mode": "litmus",
         "workbench": json.dumps(wb),
-        "oracle_spec": {"winner": winner_id, "exit_vector_distance_A": round(span, 4), "survivor_scores": {k: round(v, 4) for k, v in surv_scores.items()}},
+        "oracle_spec": {
+            "winner": winner_id,
+            "exit_vector_distance_A": round(span, 4),
+            "survivor_scores": {k: round(v, 4) for k, v in surv_scores.items()},
+        },
     }
 
 
@@ -1479,8 +2302,12 @@ def generate_tasks(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Generate deterministic Hard v2 DDB + SMDD drug-discovery oracle tasks.")
-    parser.add_argument("--molecules", type=Path, default=None, help="Local CSV/SMI/JSONL of public ChEMBL/ZINC molecules.")
+    parser = argparse.ArgumentParser(
+        description="Generate deterministic Hard v2 DDB + SMDD drug-discovery oracle tasks."
+    )
+    parser.add_argument(
+        "--molecules", type=Path, default=None, help="Local CSV/SMI/JSONL of public ChEMBL/ZINC molecules."
+    )
     parser.add_argument(
         "--hf-dataset",
         default=None,
@@ -1489,7 +2316,9 @@ def main() -> None:
     parser.add_argument("--hf-split", default="train", help="Split of --hf-dataset to stream (default: train).")
     parser.add_argument("--hf-smiles-column", default=None, help="Override SMILES column name in --hf-dataset.")
     parser.add_argument("--max-molecules", type=int, default=15_000, help="Max molecules to stream from --hf-dataset.")
-    parser.add_argument("--exclude-litmus", type=Path, default=None, help="Litmus test JSONL whose scaffolds to exclude.")
+    parser.add_argument(
+        "--exclude-litmus", type=Path, default=None, help="Litmus test JSONL whose scaffolds to exclude."
+    )
     parser.add_argument("--split", choices=("train", "eval", "fresh"), default="train")
     parser.add_argument("--count", type=int, default=120, help="Number of oracle tasks to generate.")
     parser.add_argument("--seed", type=int, default=42)
@@ -1528,13 +2357,17 @@ def main() -> None:
     active_pool = splits[args.split]
     if len(active_pool) < 4:
         if args.molecules is not None or args.hf_dataset is not None:
-            raise ValueError(f"Split {args.split!r} has only {len(active_pool)} molecules after scaffold partitioning.")
+            raise ValueError(
+                f"Split {args.split!r} has only {len(active_pool)} molecules after scaffold partitioning."
+            )
         active_pool = pool
 
     tag_map = {"train": "TR", "eval": "EV", "fresh": "FR"}
     rows = generate_tasks(active_pool, count=args.count, seed=args.seed, split_tag=tag_map[args.split])
     save_jsonl(args.out, rows)
-    print(f"Wrote {len(rows)} deterministic Hard v2 {args.split} tasks across {len(TASK_FAMILIES)} families to {args.out}")
+    print(
+        f"Wrote {len(rows)} deterministic Hard v2 {args.split} tasks across {len(TASK_FAMILIES)} families to {args.out}"
+    )
 
 
 if __name__ == "__main__":

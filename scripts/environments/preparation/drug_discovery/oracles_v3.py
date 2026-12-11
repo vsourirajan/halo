@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import functools
+import itertools
 import json
 import math
 import random
@@ -32,8 +33,8 @@ if HAS_RDKIT:
     from rdkit import Chem
 
     _AMBIGUOUS_FG_SMARTS = (
-        Chem.MolFromSmarts("[#7]C(=O)[#7]"),      # urea
-        Chem.MolFromSmarts("[#8]C(=O)[#7]"),      # carbamate
+        Chem.MolFromSmarts("[#7]C(=O)[#7]"),  # urea
+        Chem.MolFromSmarts("[#8]C(=O)[#7]"),  # carbamate
         Chem.MolFromSmarts("[#7]S(=O)(=O)[#7]"),  # sulfamide
     )
     _NITRILE_SMARTS = Chem.MolFromSmarts("[CX2]#[NX1]")
@@ -42,7 +43,7 @@ else:
     _NITRILE_SMARTS = None
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def _is_unambiguous_fg(smiles: str) -> bool:
     """Exclude ureas, carbamates, and sulfamides so amide/sulfonamide SMILES screening has zero edge-case ambiguity."""
     if not HAS_RDKIT:
@@ -53,7 +54,7 @@ def _is_unambiguous_fg(smiles: str) -> bool:
     return not any(mol.HasSubstructMatch(pat) for pat in _AMBIGUOUS_FG_SMARTS)
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def _has_nitrile(smiles: str) -> bool:
     if not HAS_RDKIT or _NITRILE_SMARTS is None:
         return "C#N" in smiles or "N#C" in smiles
@@ -71,17 +72,29 @@ V3_TASK_FAMILIES: tuple[str, ...] = (
 
 _PROGRAMS: tuple[dict[str, str], ...] = (
     {"target": "LRRK2 kinase", "indication": "Parkinson's disease", "modality": "oral CNS-penetrant"},
-    {"target": "TYK2 JH2 pseudokinase", "indication": "moderate-to-severe plaque psoriasis", "modality": "once-daily oral"},
+    {
+        "target": "TYK2 JH2 pseudokinase",
+        "indication": "moderate-to-severe plaque psoriasis",
+        "modality": "once-daily oral",
+    },
     {"target": "BTK", "indication": "relapsed B-cell lymphoma", "modality": "reversible oral"},
     {"target": "IRAK4", "indication": "autoimmune rheumatoid arthritis", "modality": "oral small-molecule"},
     {"target": "KRAS-G12D", "indication": "pancreatic ductal adenocarcinoma", "modality": "non-covalent"},
     {"target": "BACE1", "indication": "early Alzheimer's disease", "modality": "brain-penetrant oral"},
     {"target": "MALT1 paracaspase", "indication": "activated B-cell DLBCL", "modality": "allosteric oral"},
-    {"target": "NLRP3 inflammasome", "indication": "cryopyrin-associated autoinflammatory disease", "modality": "oral CNS-active"},
+    {
+        "target": "NLRP3 inflammasome",
+        "indication": "cryopyrin-associated autoinflammatory disease",
+        "modality": "oral CNS-active",
+    },
     {"target": "PRMT5-MTA complex", "indication": "MTAP-deleted solid tumors", "modality": "MTA-cooperative oral"},
     {"target": "WEE1 kinase", "indication": "high-grade serous ovarian cancer", "modality": "selective oral"},
     {"target": "RIPK1 kinase", "indication": "ulcerative colitis", "modality": "peripherally restricted oral"},
-    {"target": "KAT6A acetyltransferase", "indication": "ER+/HER2- metastatic breast cancer", "modality": "oral small-molecule"},
+    {
+        "target": "KAT6A acetyltransferase",
+        "indication": "ER+/HER2- metastatic breast cancer",
+        "modality": "oral small-molecule",
+    },
     {"target": "USP1 deubiquitinase", "indication": "BRCA-mutant breast cancer", "modality": "oral small-molecule"},
     {"target": "ROCK2 kinase", "indication": "idiopathic pulmonary fibrosis", "modality": "selective oral"},
     {"target": "DGKA kinase", "indication": "checkpoint-refractory solid tumors", "modality": "immuno-oncology oral"},
@@ -94,6 +107,107 @@ _ROTATED_FORMATS: tuple[tuple[str, str], ...] = (
     ("fmt_04", "Give your final answer as [Answer: ...]."),
     ("fmt_00", "Wrap your final answer in ((...))."),
 )
+
+
+_POCKET_TOLERANCES_A = (0.40, 0.45, 0.50)
+_LINING_ATOM_SPREAD_A = 5.0
+_SHORTCUT_MARGIN = 1.5
+_MAX_SITE_DRAWS = 500
+
+
+def _weighted_point(atoms: list[list[float]], weights: tuple[float, ...]) -> list[float]:
+    return [round(sum(w * atom[i] for w, atom in zip(weights, atoms, strict=True)), 2) for i in range(3)]
+
+
+def _centroid_shortcuts(atoms: list[list[float]], weights: tuple[float, ...]) -> list[list[float]]:
+    """Points reached by averaging the atoms, taking one atom, or pairing the weights with the wrong atoms."""
+    mean = [sum(atom[i] for atom in atoms) / 3 for i in range(3)]
+    permuted = [_weighted_point(atoms, p) for p in set(itertools.permutations(weights)) if p != tuple(weights)]
+    return [mean, *atoms, *permuted]
+
+
+def _projection_shortcuts(anchor: list[float], vec: list[float], dist: float) -> list[list[float]]:
+    """Points reached by skipping the projection, skipping the normalization, or projecting the wrong way."""
+    norm = math.sqrt(sum(c * c for c in vec))
+    return [anchor, [anchor[i] + vec[i] for i in range(3)], [anchor[i] - dist * vec[i] / norm for i in range(3)]]
+
+
+def _clear_of_shortcuts(point: list[float], shortcuts: list[list[float]], tol: float) -> bool:
+    return all(math.dist(point, q) > _SHORTCUT_MARGIN * tol for q in shortcuts)
+
+
+_TM_DECOY_RATE = 0.85
+
+
+def _epistasis_tm_decoys(
+    rng: random.Random,
+    totals: dict[str, tuple[float, float, float]],
+    cuts: tuple[float, float, float, float],
+    tm: dict[str, float],
+) -> dict[str, float]:
+    """``Tm_C`` for every double mutant that fails a binding, folding or expression gate: drawn between the Tm gate
+    and the best qualifier's, except that, at ``_TM_DECOY_RATE``, one failing only the epistatic folding gate tops
+    the panel, so the highest ``Tm_C`` is not the answer."""
+    bind_cut, fold_cut, expr_cut, tm_cut = cuts
+    gated = [v for v, (b, f, e) in totals.items() if not (b <= bind_cut and f <= fold_cut and e >= expr_cut)]
+    top = max(tm[v] for v in totals if v not in gated and tm[v] >= tm_cut)
+    new = {v: round(rng.uniform(tm_cut + 0.5, max(tm_cut + 0.6, top - 0.3)), 1) for v in gated}
+    fold_only = [v for v in gated if totals[v][0] <= bind_cut and totals[v][2] >= expr_cut + 0.02]
+    if fold_only and rng.random() < _TM_DECOY_RATE:
+        new[rng.choice(fold_only)] = round(top + rng.uniform(0.8, 3.0), 1)
+    return new
+
+
+_POTENT_LLE_FAIL_RATE = 0.75
+
+
+def _admet_decoy_assays(
+    rng: random.Random,
+    assays: dict[str, dict[str, float]],
+    heavy: dict[str, int],
+    roles: dict[str, str],
+    cuts: tuple[float, float, float],
+) -> None:
+    """Rewrites every compound but the winner and runner with no per-role constant: the SMILES-ineligible ones are
+    drawn at random except the two smallest, which beat the winner on every ranking objective (they win only if the
+    screen is skipped); each efficiency failure gets its own clearance; at ``_POTENT_LLE_FAIL_RATE`` the LLE failure is
+    the most potent eligible compound."""
+    le_cut, lle_cut, cl_cut = cuts
+    win = next(m for m, r in roles.items() if r == "winner")
+    w = assays[win]
+    w_le, w_lle = 1.37 * w["pIC50"] / heavy[win], w["pIC50"] - w["logD"]
+    for k, m in enumerate(sorted((m for m, r in roles.items() if r == "fail_smiles"), key=lambda m: heavy[m])):
+        if k < 2:
+            pic = math.ceil((max(w_le, le_cut) + rng.uniform(0.01, 0.05)) * heavy[m] / 1.37 * 100) / 100
+            lle = max(w_lle, lle_cut) + rng.uniform(0.2, 0.8)
+            cl = rng.uniform(4.0, max(4.5, min(w["cl_int"], cl_cut) - 0.5))
+            assays[m] = {"pIC50": pic, "logD": round(pic - lle, 2), "cl_int": round(cl, 1)}
+        else:
+            pic = round(rng.uniform(5.5, 9.5), 2)
+            assays[m] = {
+                "pIC50": pic,
+                "logD": round(rng.uniform(0.2, 4.8), 2),
+                "cl_int": round(rng.uniform(4.0, 45.0), 1),
+            }
+    for m, r in roles.items():
+        if r.startswith("fail_le"):
+            pic = assays[m]["pIC50"]
+            assays[m] = {
+                "pIC50": pic,
+                "logD": round(pic - (lle_cut + rng.uniform(0.3, 1.2)), 2),
+                "cl_int": round(rng.uniform(5.0, cl_cut - 2.0), 1),
+            }
+    for m, r in roles.items():
+        if r == "fail_lle":
+            pic = assays[m]["pIC50"]
+            if rng.random() < _POTENT_LLE_FAIL_RATE:
+                top = max(assays[o]["pIC50"] for o, ro in roles.items() if ro != "fail_smiles" and o != m)
+                pic = round(top + rng.uniform(0.2, 1.0), 2)
+            assays[m] = {
+                "pIC50": pic,
+                "logD": round(pic - (lle_cut - rng.uniform(0.35, 0.85)), 2),
+                "cl_int": round(rng.uniform(5.0, cl_cut - 2.0), 1),
+            }
 
 
 def _pick_program(rng: random.Random) -> dict[str, str]:
@@ -114,7 +228,7 @@ def _build_pocket_pharmacophore_3d(
     n_sites = rng.choice([3, 4, 5])
     geo_mode = rng.choice(["vector_projection", "weighted_centroid"])
     target_region = rng.choice(["orthosteric_core", "hinge_cleft", "catalytic_pocket", "selectivity_pocket"])
-    tol = rng.choice([0.70, 0.75, 0.80])
+    tol = rng.choice(_POCKET_TOLERANCES_A)
 
     triplets = [
         ("Donor", "ASP", "Acceptor", 2.95),
@@ -129,17 +243,22 @@ def _build_pocket_pharmacophore_3d(
     residues: list[dict[str, Any]] = []
     offsets = [(3.4, -2.1, 1.7), (-3.1, 2.7, -1.5), (1.2, 3.3, 2.8), (-1.8, -2.9, 2.4), (2.6, 1.4, -3.0)]
 
-    for k, ((ligand_type, res_name, res_role, dist), (dx, dy, dz)) in enumerate(zip(chosen, offsets[:n_sites], strict=True)):
+    for k, ((ligand_type, res_name, res_role, dist), (dx, dy, dz)) in enumerate(
+        zip(chosen, offsets[:n_sites], strict=True)
+    ):
         r_idx = 42 + k * 29 + rng.randint(1, 16)
         ax, ay, az = round(cx + dx, 2), round(cy + dy, 2), round(cz + dz, 2)
         if geo_mode == "vector_projection":
-            vx = round(rng.choice([-1, 1]) * rng.uniform(1.2, 4.5), 2)
-            vy = round(rng.choice([-1, 1]) * rng.uniform(1.2, 4.5), 2)
-            vz = round(rng.choice([-1, 1]) * rng.uniform(1.2, 4.5), 2)
-            norm = math.sqrt(vx * vx + vy * vy + vz * vz)
-            px = round(ax + dist * vx / norm, 2)
-            py = round(ay + dist * vy / norm, 2)
-            pz = round(az + dist * vz / norm, 2)
+            for _ in range(_MAX_SITE_DRAWS):
+                vx, vy, vz = (round(rng.choice([-1, 1]) * rng.uniform(1.2, 4.5), 2) for _ in range(3))
+                norm = math.sqrt(vx * vx + vy * vy + vz * vz)
+                px, py, pz = (round(c + dist * v / norm, 2) for c, v in ((ax, vx), (ay, vy), (az, vz)))
+                if _clear_of_shortcuts([px, py, pz], _projection_shortcuts([ax, ay, az], [vx, vy, vz], dist), tol):
+                    break
+            else:
+                raise RuntimeError(
+                    "no direction vector keeps the projected point clear of its shortcuts; lower the tolerance"
+                )
             expected_points.append({"x": px, "y": py, "z": pz, "type": ligand_type})
             residues.append(
                 {
@@ -155,12 +274,18 @@ def _build_pocket_pharmacophore_3d(
         else:
             # 3 non-collinear lining atoms with normalized weights (w_a + w_b + w_c = 1.0)
             a_xyz = [ax, ay, az]
-            b_xyz = [round(ax + rng.uniform(-4.0, 4.0), 2), round(ay + rng.uniform(-4.0, 4.0), 2), round(az + rng.uniform(-4.0, 4.0), 2)]
-            c_xyz = [round(ax + rng.uniform(-4.0, 4.0), 2), round(ay + rng.uniform(-4.0, 4.0), 2), round(az + rng.uniform(-4.0, 4.0), 2)]
-            wa, wb_w, wc = rng.choice([(0.5, 0.3, 0.2), (0.4, 0.4, 0.2), (0.6, 0.25, 0.15), (0.45, 0.35, 0.2)])
-            px = round(wa * a_xyz[0] + wb_w * b_xyz[0] + wc * c_xyz[0], 2)
-            py = round(wa * a_xyz[1] + wb_w * b_xyz[1] + wc * c_xyz[1], 2)
-            pz = round(wa * a_xyz[2] + wb_w * b_xyz[2] + wc * c_xyz[2], 2)
+            spread = _LINING_ATOM_SPREAD_A
+            for _ in range(_MAX_SITE_DRAWS):
+                b_xyz = [round(c + rng.uniform(-spread, spread), 2) for c in a_xyz]
+                c_xyz = [round(c + rng.uniform(-spread, spread), 2) for c in a_xyz]
+                wa, wb_w, wc = rng.choice([(0.5, 0.3, 0.2), (0.4, 0.4, 0.2), (0.6, 0.25, 0.15), (0.45, 0.35, 0.2)])
+                px, py, pz = _weighted_point([a_xyz, b_xyz, c_xyz], (wa, wb_w, wc))
+                if _clear_of_shortcuts([px, py, pz], _centroid_shortcuts([a_xyz, b_xyz, c_xyz], (wa, wb_w, wc)), tol):
+                    break
+            else:
+                raise RuntimeError(
+                    "no lining-atom draw keeps the weighted centroid clear of its shortcuts; widen the atom spread"
+                )
             expected_points.append({"x": px, "y": py, "z": pz, "type": ligand_type})
             residues.append(
                 {
@@ -176,7 +301,11 @@ def _build_pocket_pharmacophore_3d(
             )
 
     n_dist = 40 - n_sites
-    distractor_regions = ["rim"] * (n_dist // 2) + ["solvent_exposed"] * (n_dist // 4) + ["allosteric_cryptic"] * (n_dist - n_dist // 2 - n_dist // 4)
+    distractor_regions = (
+        ["rim"] * (n_dist // 2)
+        + ["solvent_exposed"] * (n_dist // 4)
+        + ["allosteric_cryptic"] * (n_dist - n_dist // 2 - n_dist // 4)
+    )
     aa_choices = ["ALA", "GLY", "SER", "VAL", "THR", "PRO", "ASN", "GLN", "MET", "ILE"]
     for d, reg in enumerate(distractor_regions):
         is_allo = reg == "allosteric_cryptic"
@@ -189,17 +318,37 @@ def _build_pocket_pharmacophore_3d(
         if geo_mode == "vector_projection":
             base_rec.update(
                 {
-                    "anchor_xyz": [round(cx + rng.uniform(-11, 11), 2), round(cy + rng.uniform(-11, 11), 2), round(cz + rng.uniform(-11, 11), 2)],
-                    "direction_vec": [round(rng.uniform(-3.5, 3.5), 2), round(rng.uniform(-3.5, 3.5), 2), round(rng.uniform(-3.5, 3.5), 2)],
+                    "anchor_xyz": [
+                        round(cx + rng.uniform(-11, 11), 2),
+                        round(cy + rng.uniform(-11, 11), 2),
+                        round(cz + rng.uniform(-11, 11), 2),
+                    ],
+                    "direction_vec": [
+                        round(rng.uniform(-3.5, 3.5), 2),
+                        round(rng.uniform(-3.5, 3.5), 2),
+                        round(rng.uniform(-3.5, 3.5), 2),
+                    ],
                     "ideal_contact_dist_A": round(rng.uniform(2.9, 3.8), 2) if is_allo else None,
                 }
             )
         else:
             base_rec.update(
                 {
-                    "atom_a_xyz": [round(cx + rng.uniform(-10, 10), 2), round(cy + rng.uniform(-10, 10), 2), round(cz + rng.uniform(-10, 10), 2)],
-                    "atom_b_xyz": [round(cx + rng.uniform(-10, 10), 2), round(cy + rng.uniform(-10, 10), 2), round(cz + rng.uniform(-10, 10), 2)],
-                    "atom_c_xyz": [round(cx + rng.uniform(-10, 10), 2), round(cy + rng.uniform(-10, 10), 2), round(cz + rng.uniform(-10, 10), 2)],
+                    "atom_a_xyz": [
+                        round(cx + rng.uniform(-10, 10), 2),
+                        round(cy + rng.uniform(-10, 10), 2),
+                        round(cz + rng.uniform(-10, 10), 2),
+                    ],
+                    "atom_b_xyz": [
+                        round(cx + rng.uniform(-10, 10), 2),
+                        round(cy + rng.uniform(-10, 10), 2),
+                        round(cz + rng.uniform(-10, 10), 2),
+                    ],
+                    "atom_c_xyz": [
+                        round(cx + rng.uniform(-10, 10), 2),
+                        round(cy + rng.uniform(-10, 10), 2),
+                        round(cz + rng.uniform(-10, 10), 2),
+                    ],
                     "weights_abc": [0.5, 0.3, 0.2] if is_allo else None,
                 }
             )
@@ -286,7 +435,9 @@ def _build_protein_epistasis_design(
     bg_singles = all_singles[8:]
     s_map = {s["mutation"]: s for s in all_singles}
 
-    all_active_pairs = [(active_singles[i]["mutation"], active_singles[j]["mutation"]) for i in range(8) for j in range(i + 1, 8)]
+    all_active_pairs = [
+        (active_singles[i]["mutation"], active_singles[j]["mutation"]) for i in range(8) for j in range(i + 1, 8)
+    ]
     chosen_pairs = rng.sample(all_active_pairs, 16)
     roles = (
         ["winner", "surv_cool", "surv_tm_fail1", "surv_tm_fail2", "surv_weaker"]
@@ -299,6 +450,7 @@ def _build_protein_epistasis_design(
     molecules: dict[str, Any] = {}
     assays: dict[str, dict[str, Any]] = {}
     epistasis_pairs: list[dict[str, Any]] = []
+    totals: dict[str, tuple[float, float, float]] = {}
     winner_id = ""
 
     for i, ((ma, mb), role) in enumerate(zip(chosen_pairs, roles, strict=True)):
@@ -356,8 +508,17 @@ def _build_protein_epistasis_design(
         )
         molecules[vid] = {"mut_a": ma, "mut_b": mb}
         assays[vid] = {"Tm_C": tm_c}
+        totals[vid] = (add_bind + epi_bind, add_fold + epi_fold, expr * expr_factor)
 
-    bg_pairs = [(bg_singles[i]["mutation"], bg_singles[j]["mutation"]) for i in range(len(bg_singles)) for j in range(i + 1, len(bg_singles))]
+    tm_now = {v: a["Tm_C"] for v, a in assays.items()}
+    for vid, tm_c in _epistasis_tm_decoys(rng, totals, (bind_cut, fold_cut, expr_cut, tm_cut), tm_now).items():
+        assays[vid]["Tm_C"] = tm_c
+
+    bg_pairs = [
+        (bg_singles[i]["mutation"], bg_singles[j]["mutation"])
+        for i in range(len(bg_singles))
+        for j in range(i + 1, len(bg_singles))
+    ]
     for ma, mb in rng.sample(bg_pairs, 29):
         epistasis_pairs.append(
             {
@@ -417,83 +578,133 @@ def _build_protein_epistasis_design(
     }
 
 
+SAR_FEATURES = (
+    "mw",
+    "logp",
+    "tpsa",
+    "hbd",
+    "hba",
+    "rot_bonds",
+    "aromatic_rings",
+    "has_heterocycle",
+    "has_halogen",
+    "has_amide",
+    "has_sulfonamide",
+)
+_SAR_THRESHOLD_STEP = {
+    "mw": 10.0,
+    "logp": 0.1,
+    "tpsa": 5.0,
+    "hbd": 1.0,
+    "hba": 1.0,
+    "rot_bonds": 1.0,
+    "aromatic_rings": 1.0,
+}
+_SAR_RULE_DRAWS = 400
+_SAR_NEAR_MISSES_PER_CLAUSE = 2
+
+
+def _clause_holds(clause: tuple[str, str, Any], mol: dict[str, Any]) -> bool:
+    key, op, value = clause
+    if op == "is":
+        return bool(mol[key]) == value
+    return float(mol[key]) >= value if op == ">=" else float(mol[key]) <= value
+
+
+def _clause_text(clause: tuple[str, str, Any]) -> str:
+    key, op, value = clause
+    if op == "is":
+        return key if value else f"not {key}"
+    return f"{key} {op} {value:g}"
+
+
+def _near_misses(clauses: list, negatives: list[dict[str, Any]]) -> dict[int, list[dict[str, Any]]]:
+    """Inactives failing exactly one clause, by that clause: the molecules that make each clause learnable."""
+    out: dict[int, list[dict[str, Any]]] = {i: [] for i in range(len(clauses))}
+    for m in negatives:
+        failed = [i for i, c in enumerate(clauses) if not _clause_holds(c, m)]
+        if len(failed) == 1:
+            out[failed[0]].append(m)
+    return out
+
+
+def _sample_sar_rule(rng: random.Random, pool: list[dict[str, Any]], need: int) -> list[tuple[str, str, Any]]:
+    """2-3 clauses over distinct descriptors, numeric thresholds at random inner quantiles of the pool rounded to a
+    readable step; the first draw leaving ``need`` actives and inactives and near misses on every clause wins, else
+    the closest."""
+    best, best_key = None, None
+    for _ in range(_SAR_RULE_DRAWS):
+        clauses = []
+        for key in rng.sample(SAR_FEATURES, rng.choice([2, 3])):
+            if key.startswith("has_"):
+                clauses.append((key, "is", rng.random() < 0.6))
+                continue
+            values = sorted(float(m[key]) for m in pool)
+            step = _SAR_THRESHOLD_STEP[key]
+            quantile = values[int(rng.uniform(0.25, 0.75) * (len(values) - 1))]
+            clauses.append((key, rng.choice([">=", "<="]), round(round(quantile / step) * step, 1)))
+        pos = [m for m in pool if all(_clause_holds(c, m) for c in clauses)]
+        neg = [m for m in pool if not all(_clause_holds(c, m) for c in clauses)]
+        thin = min(len(v) for v in _near_misses(clauses, neg).values())
+        key = (max(0, need - len(pos)) + max(0, need - len(neg)), max(0, 2 * _SAR_NEAR_MISSES_PER_CLAUSE - thin))
+        if best_key is None or key < best_key:
+            best, best_key = clauses, key
+        if key == (0, 0):
+            break
+    return best
+
+
+def _sar_split(
+    rng: random.Random, pool: list[dict[str, Any]], n_train_half: int, n_test_half: int
+) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]]]:
+    """``(rule, train, test)`` with balanced, molecule-disjoint splits; each split's inactives include up to
+    ``_SAR_NEAR_MISSES_PER_CLAUSE`` near misses per clause, so every clause is identifiable and tested."""
+    pool = list({m["smiles"]: m for m in pool}.values())
+    clauses = _sample_sar_rule(rng, pool, n_train_half + n_test_half)
+    pos = [m for m in pool if all(_clause_holds(c, m) for c in clauses)]
+    neg = [m for m in pool if not all(_clause_holds(c, m) for c in clauses)]
+    misses = _near_misses(clauses, neg)
+    used: set[str] = set()
+
+    def _take(items: list[dict[str, Any]], n: int) -> list[dict[str, Any]]:
+        fresh = [m for m in items if m["smiles"] not in used]
+        chosen = (
+            rng.sample(fresh, n) if len(fresh) >= n else fresh + [rng.choice(items) for _ in range(n - len(fresh))]
+        )
+        used.update(m["smiles"] for m in chosen)
+        return chosen
+
+    def _rec(tag_id: str, m: dict[str, Any], active: bool) -> dict[str, Any]:
+        return {"id": tag_id, "smiles": m["smiles"], "active": active, "features": {k: m[k] for k in SAR_FEATURES}}
+
+    splits = []
+    for prefix, n in (("TR", n_train_half), ("TE", n_test_half)):
+        inactive = [m for i in misses for m in _take(misses[i], min(_SAR_NEAR_MISSES_PER_CLAUSE, len(misses[i])))]
+        inactive += _take(neg, n - len(inactive))
+        mols = [_rec(f"{prefix}_A{i}", m, True) for i, m in enumerate(_take(pos, n))]
+        mols += [_rec(f"{prefix}_I{i}", m, False) for i, m in enumerate(inactive)]
+        rng.shuffle(mols)
+        splits.append(mols)
+    return " and ".join(_clause_text(c) for c in clauses), splits[0], splits[1]
+
+
 def _build_pharmacophore_sar_induction(
     rng: random.Random, pool: list[dict[str, Any]], idx: int, tag: str = "V3"
 ) -> dict[str, Any]:
-    """2D SAR/pharmacophore hypothesis induction over 100% REAL unmodified ChEMBL RDKit descriptors!
-    15 diverse medicinal-chemistry rules + randomized train/test counts (18-22 train, 14-18 test)."""
+    """2D SAR/pharmacophore hypothesis induction over real ChEMBL RDKit descriptors: a rule sampled per task
+    (:func:`_sar_split`) and randomized train/test counts (18-22 train, 14-18 test)."""
     prog = _pick_program(rng)
-    feature_keys = (
-        "mw", "logp", "tpsa", "hbd", "hba", "rot_bonds",
-        "aromatic_rings", "has_heterocycle", "has_halogen", "has_amide", "has_sulfonamide",
-    )
-    rule_specs = [
-        ("hbd >= 1 and aromatic_rings >= 2 and (tpsa / mw) <= 0.22", lambda f: f["hbd"] >= 1 and f["aromatic_rings"] >= 2 and (f["tpsa"] / max(f["mw"], 1.0)) <= 0.22),
-        ("(has_sulfonamide or has_amide) and hba >= 4 and logp <= 3.8", lambda f: (bool(f["has_sulfonamide"]) or bool(f["has_amide"])) and f["hba"] >= 4 and f["logp"] <= 3.8),
-        ("has_halogen and aromatic_rings >= 2 and (logp - 0.5 * hbd) >= 2.0", lambda f: bool(f["has_halogen"]) and f["aromatic_rings"] >= 2 and (f["logp"] - 0.5 * f["hbd"]) >= 2.0),
-        ("has_heterocycle and not has_sulfonamide and hba >= 4 and mw <= 430", lambda f: bool(f["has_heterocycle"]) and not bool(f["has_sulfonamide"]) and f["hba"] >= 4 and f["mw"] <= 430),
-        ("6 <= (hbd + hba) <= 10 and rot_bonds <= 7 and aromatic_rings >= 2", lambda f: 6 <= (f["hbd"] + f["hba"]) <= 10 and f["rot_bonds"] <= 7 and f["aromatic_rings"] >= 2),
-        ("has_amide and (has_halogen or has_heterocycle) and 55 <= tpsa <= 115", lambda f: bool(f["has_amide"]) and (bool(f["has_halogen"]) or bool(f["has_heterocycle"])) and 55 <= f["tpsa"] <= 115),
-        ("aromatic_rings >= 2 and rot_bonds <= 6 and 1.8 <= logp <= 4.3 and hbd >= 1", lambda f: f["aromatic_rings"] >= 2 and f["rot_bonds"] <= 6 and 1.8 <= f["logp"] <= 4.3 and f["hbd"] >= 1),
-        ("has_heterocycle and hbd >= 1 and (mw <= 370 or tpsa <= 80)", lambda f: bool(f["has_heterocycle"]) and f["hbd"] >= 1 and (f["mw"] <= 370 or f["tpsa"] <= 80)),
-        ("3 <= hba <= 7 and (mw / max(hba, 1)) <= 90 and not has_halogen", lambda f: 3 <= f["hba"] <= 7 and (f["mw"] / max(f["hba"], 1)) <= 90 and not bool(f["has_halogen"])),
-        ("(has_halogen or has_sulfonamide) and 1 <= hbd <= 3 and mw <= 450", lambda f: (bool(f["has_halogen"]) or bool(f["has_sulfonamide"])) and 1 <= f["hbd"] <= 3 and f["mw"] <= 450),
-        ("has_amide and not has_halogen and rot_bonds <= 7 and logp <= 3.5", lambda f: bool(f["has_amide"]) and not bool(f["has_halogen"]) and f["rot_bonds"] <= 7 and f["logp"] <= 3.5),
-        ("aromatic_rings >= 3 and tpsa <= 95 and hbd <= 2", lambda f: f["aromatic_rings"] >= 3 and f["tpsa"] <= 95 and f["hbd"] <= 2),
-        ("(hba - hbd) >= 3 and mw <= 440 and has_heterocycle", lambda f: (f["hba"] - f["hbd"]) >= 3 and f["mw"] <= 440 and bool(f["has_heterocycle"])),
-        ("tpsa >= 60 and logp <= 3.2 and aromatic_rings >= 2 and not has_sulfonamide", lambda f: f["tpsa"] >= 60 and f["logp"] <= 3.2 and f["aromatic_rings"] >= 2 and not bool(f["has_sulfonamide"])),
-        ("has_halogen and rot_bonds <= 6 and (tpsa / mw) <= 0.25 and hba >= 3", lambda f: bool(f["has_halogen"]) and f["rot_bonds"] <= 6 and (f["tpsa"] / max(f["mw"], 1.0)) <= 0.25 and f["hba"] >= 3),
-    ]
-
     n_train_half = rng.choice([9, 10, 11])
     n_test_half = rng.choice([7, 8, 9])
-    need = n_train_half + n_test_half
-
-    shuffled_rules = list(rule_specs)
-    rng.shuffle(shuffled_rules)
-    chosen_rule = None
-    pos_pool: list[dict[str, Any]] = []
-    neg_pool: list[dict[str, Any]] = []
-    for rule_desc, rule_fn in shuffled_rules:
-        pos = [m for m in pool if bool(rule_fn(m))]
-        neg = [m for m in pool if not bool(rule_fn(m))]
-        if len(pos) >= need and len(neg) >= need:
-            chosen_rule = (rule_desc, rule_fn)
-            pos_pool, neg_pool = pos, neg
-            break
-
-    if chosen_rule is None:
-        for rule_desc, rule_fn in shuffled_rules:
-            pos = [m for m in pool if bool(rule_fn(m))]
-            neg = [m for m in pool if not bool(rule_fn(m))]
-            if len(pos) >= 4 and len(neg) >= 4:
-                chosen_rule = (rule_desc, rule_fn)
-                pos_pool, neg_pool = pos, neg
-                break
-    assert chosen_rule is not None
-    rule_desc, _ = chosen_rule
-
-    def _pick_n(items: list[dict[str, Any]], n: int) -> list[dict[str, Any]]:
-        return rng.sample(items, n) if len(items) >= n else [rng.choice(items) for _ in range(n)]
-
-    picked_pos = _pick_n(pos_pool, need)
-    picked_neg = _pick_n(neg_pool, need)
-
-    def _rec(tag_id: str, m: dict[str, Any], active: bool) -> dict[str, Any]:
-        return {"id": tag_id, "smiles": m["smiles"], "active": active, "features": {k: m[k] for k in feature_keys}}
-
-    train_mols = [_rec(f"TR_A{i}", m, True) for i, m in enumerate(picked_pos[:n_train_half])] + [
-        _rec(f"TR_I{i}", m, False) for i, m in enumerate(picked_neg[:n_train_half])
-    ]
-    test_mols = [_rec(f"TE_A{i}", m, True) for i, m in enumerate(picked_pos[n_train_half:need])] + [
-        _rec(f"TE_I{i}", m, False) for i, m in enumerate(picked_neg[n_train_half:need])
-    ]
-    rng.shuffle(train_mols)
-    rng.shuffle(test_mols)
+    rule_desc, train_mols, test_mols = _sar_split(rng, pool, n_train_half, n_test_half)
 
     wb = {
         "predicate_train": train_mols,
-        "kb": {"train_summary": [{"id": m["id"], "smiles": m["smiles"], "active": m["active"], **m["features"]} for m in train_mols]},
+        "kb": {
+            "train_summary": [
+                {"id": m["id"], "smiles": m["smiles"], "active": m["active"], **m["features"]} for m in train_mols
+            ]
+        },
     }
     prompt = (
         f"Our primary biochemical screen for the {prog['modality']} {prog['target']} program ({prog['indication']}, "
@@ -532,17 +743,27 @@ def _build_lead_optimization_blind(
     primary_liab = rng.choice(["cyp3a4", "herg", "cl_int"])
     budget = 19 if n_analogs == 8 else 21
 
-    drug_like = [m for m in pool if float(m["mw"]) < 560.0 and float(m["tpsa"]) < 130.0 and not bool(m.get("has_structural_alert"))]
+    drug_like = [
+        m
+        for m in pool
+        if float(m["mw"]) < 560.0 and float(m["tpsa"]) < 130.0 and not bool(m.get("has_structural_alert"))
+    ]
     if len(drug_like) < n_analogs + 1:
         drug_like = list(pool)
-    cands = rng.sample(drug_like, n_analogs + 1) if len(drug_like) >= n_analogs + 1 else [rng.choice(drug_like) for _ in range(n_analogs + 1)]
+    cands = (
+        rng.sample(drug_like, n_analogs + 1)
+        if len(drug_like) >= n_analogs + 1
+        else [rng.choice(drug_like) for _ in range(n_analogs + 1)]
+    )
 
     base_cyp = round(rng.uniform(0.62, 0.80) if primary_liab == "cyp3a4" else rng.uniform(0.22, 0.38), 2)
     base_herg = round(rng.uniform(0.62, 0.80) if primary_liab == "herg" else rng.uniform(0.22, 0.40), 2)
     base_cl = round(rng.uniform(42.0, 60.0) if primary_liab == "cl_int" else rng.uniform(14.0, 24.0), 1)
     base_aff = round(rng.uniform(-1.20, -0.65), 2)
 
-    liab_drop = round(rng.uniform(0.10, 0.16), 2) if primary_liab in ("cyp3a4", "herg") else round(rng.uniform(14.0, 20.0), 1)
+    liab_drop = (
+        round(rng.uniform(0.10, 0.16), 2) if primary_liab in ("cyp3a4", "herg") else round(rng.uniform(14.0, 20.0), 1)
+    )
     aff_tol = round(rng.uniform(0.25, 0.35), 2)
     sec_tol = round(rng.uniform(0.08, 0.12), 2)
     shape_cut = round(rng.uniform(0.68, 0.74), 2)
@@ -569,7 +790,11 @@ def _build_lead_optimization_blind(
     rng.shuffle(kill_order)
     # 8 analogs: 4+1+1+1+1=8 -> funnel 8+4+3+2+1=18 <= 19; 9 analogs: 5+1+1+1+1=9 -> funnel 9+4+3+2+1=19 <= 21!
     n_top_kill = n_analogs - 4
-    roles = ["winner"] + [f"fail_{kill_order[0]}"] * n_top_kill + [f"fail_{kill_order[1]}", f"fail_{kill_order[2]}", f"fail_{kill_order[3]}"]
+    roles = (
+        ["winner"]
+        + [f"fail_{kill_order[0]}"] * n_top_kill
+        + [f"fail_{kill_order[1]}", f"fail_{kill_order[2]}", f"fail_{kill_order[3]}"]
+    )
     rng.shuffle(roles)
 
     winner_id = ""
@@ -579,7 +804,10 @@ def _build_lead_optimization_blind(
         rec: dict[str, float] = {}
         for k in assay_keys:
             if k == primary_liab:
-                rec[k] = round(base_map[k] - liab_drop - (rng.uniform(0.05, 0.14) if k != "cl_int" else rng.uniform(5.0, 12.0)), 2 if k != "cl_int" else 1)
+                rec[k] = round(
+                    base_map[k] - liab_drop - (rng.uniform(0.05, 0.14) if k != "cl_int" else rng.uniform(5.0, 12.0)),
+                    2 if k != "cl_int" else 1,
+                )
             elif k == sec_liab:
                 rec[k] = round(base_map[k] + rng.uniform(-0.05, sec_tol - 0.03), 2)
             elif k == "binding_affinity":
@@ -594,7 +822,15 @@ def _build_lead_optimization_blind(
         else:
             fail_k = role.removeprefix("fail_")
             if fail_k == primary_liab:
-                rec[fail_k] = round(base_map[fail_k] - (rng.uniform(0.01, liab_drop - 0.04) if fail_k != "cl_int" else rng.uniform(1.0, liab_drop - 5.0)), 2 if fail_k != "cl_int" else 1)
+                rec[fail_k] = round(
+                    base_map[fail_k]
+                    - (
+                        rng.uniform(0.01, liab_drop - 0.04)
+                        if fail_k != "cl_int"
+                        else rng.uniform(1.0, liab_drop - 5.0)
+                    ),
+                    2 if fail_k != "cl_int" else 1,
+                )
             elif fail_k == sec_liab:
                 rec[fail_k] = round(base_map[fail_k] + sec_tol + rng.uniform(0.08, 0.22), 2)
             elif fail_k == "binding_affinity":
@@ -605,7 +841,11 @@ def _build_lead_optimization_blind(
                 rec[fail_k] = round(rng.uniform(0.35, bp_cut - 0.06), 2)
         assays[mid] = rec
 
-    liab_label = {"cyp3a4": "CYP3A4 inhibition (`cyp3a4`)", "herg": "hERG liability (`herg`)", "cl_int": "hepatic intrinsic clearance (`cl_int`)"}[primary_liab]
+    liab_label = {
+        "cyp3a4": "CYP3A4 inhibition (`cyp3a4`)",
+        "herg": "hERG liability (`herg`)",
+        "cl_int": "hepatic intrinsic clearance (`cl_int`)",
+    }[primary_liab]
     sec_label = {"cyp3a4": "`cyp3a4`", "herg": "`herg`"}[sec_liab]
     wb = {"molecules": molecules, "assays": assays, "assay_budget": budget}
     prompt = (
@@ -664,13 +904,41 @@ def _build_smiles_admet_efficiency(
     cl_weight = rng.choice([0.04, 0.05, 0.06])
 
     screens = [
-        ("non_halogenated_amide", "contain an amide linkage and contain NO halogen atoms (F, Cl, Br, or I)", lambda m: bool(m["has_amide"]) and not bool(m["has_halogen"])),
-        ("halogenated_non_sulfonamide", "contain at least one halogen atom (F, Cl, Br, or I) and contain NO sulfonamide group", lambda m: bool(m["has_halogen"]) and not bool(m["has_sulfonamide"])),
-        ("non_acid_amide_or_sulfonamide", "contain either a sulfonamide or an amide group and contain NO carboxylic acid", lambda m: (bool(m["has_sulfonamide"]) or bool(m["has_amide"])) and not bool(m["has_carboxylic_acid"])),
-        ("halogenated_amide", "contain both an amide linkage and at least one halogen atom (F, Cl, Br, or I)", lambda m: bool(m["has_amide"]) and bool(m["has_halogen"])),
-        ("nitrile_non_halogen", "contain a nitrile group (-C#N) and contain NO halogen atoms (F, Cl, Br, or I)", lambda m: _has_nitrile(m["smiles"]) and not bool(m["has_halogen"])),
-        ("halogen_diaromatic_non_acid", "contain at least one halogen atom (F, Cl, Br, or I), at least two aromatic rings, and NO carboxylic acid", lambda m: bool(m["has_halogen"]) and int(m["aromatic_rings"]) >= 2 and not bool(m["has_carboxylic_acid"])),
-        ("heterocycle_non_halogen_non_sulfonamide", "contain at least one heterocyclic ring and contain NEITHER halogen atoms NOR a sulfonamide group", lambda m: bool(m["has_heterocycle"]) and not bool(m["has_halogen"]) and not bool(m["has_sulfonamide"])),
+        (
+            "non_halogenated_amide",
+            "contain an amide linkage and contain NO halogen atoms (F, Cl, Br, or I)",
+            lambda m: bool(m["has_amide"]) and not bool(m["has_halogen"]),
+        ),
+        (
+            "halogenated_non_sulfonamide",
+            "contain at least one halogen atom (F, Cl, Br, or I) and contain NO sulfonamide group",
+            lambda m: bool(m["has_halogen"]) and not bool(m["has_sulfonamide"]),
+        ),
+        (
+            "non_acid_amide_or_sulfonamide",
+            "contain either a sulfonamide or an amide group and contain NO carboxylic acid",
+            lambda m: (bool(m["has_sulfonamide"]) or bool(m["has_amide"])) and not bool(m["has_carboxylic_acid"]),
+        ),
+        (
+            "halogenated_amide",
+            "contain both an amide linkage and at least one halogen atom (F, Cl, Br, or I)",
+            lambda m: bool(m["has_amide"]) and bool(m["has_halogen"]),
+        ),
+        (
+            "nitrile_non_halogen",
+            "contain a nitrile group (-C#N) and contain NO halogen atoms (F, Cl, Br, or I)",
+            lambda m: _has_nitrile(m["smiles"]) and not bool(m["has_halogen"]),
+        ),
+        (
+            "halogen_diaromatic_non_acid",
+            "contain at least one halogen atom (F, Cl, Br, or I), at least two aromatic rings, and NO carboxylic acid",
+            lambda m: bool(m["has_halogen"]) and int(m["aromatic_rings"]) >= 2 and not bool(m["has_carboxylic_acid"]),
+        ),
+        (
+            "heterocycle_non_halogen_non_sulfonamide",
+            "contain at least one heterocyclic ring and contain NEITHER halogen atoms NOR a sulfonamide group",
+            lambda m: bool(m["has_heterocycle"]) and not bool(m["has_halogen"]) and not bool(m["has_sulfonamide"]),
+        ),
     ]
     clean_pool = [m for m in pool if _is_unambiguous_fg(m["smiles"])]
     if len(clean_pool) < 14:
@@ -702,18 +970,22 @@ def _build_smiles_admet_efficiency(
 
     pos_roles = ["winner", "runner", "fail_lle", "fail_le1", "fail_le2"]
     rng.shuffle(pos_roles)
-    entries = [(m, role) for m, role in zip(picked_pos, pos_roles, strict=True)] + [(m, "fail_smiles") for m in picked_neg]
+    entries = [(m, role) for m, role in zip(picked_pos, pos_roles, strict=True)] + [
+        (m, "fail_smiles") for m in picked_neg
+    ]
     rng.shuffle(entries)
 
     molecules: dict[str, Any] = {}
     assays: dict[str, dict[str, Any]] = {}
     winner_id = ""
     surv_scores: dict[str, float] = {}
+    roles: dict[str, str] = {}
 
     for i, (m, role) in enumerate(entries):
         mid = f"CMPD_{i + 1:02d}"
         heavy = int(m["heavy_atoms"])
         molecules[mid] = {"smiles": m["smiles"], "heavy_atoms": heavy}
+        roles[mid] = role
 
         if role == "fail_smiles":
             pic = round(max(8.5, (le_cut + 0.11) * heavy / 1.37), 2)
@@ -737,7 +1009,9 @@ def _build_smiles_admet_efficiency(
             assays[mid] = {"pIC50": pic, "logD": logd, "cl_int": cl}
             le_v = 1.37 * pic / heavy
             lle_v = pic - logd
-            surv_scores[mid] = le_v if rank_obj == "max_le" else (lle_v if rank_obj == "max_lle" else lle_v - cl_weight * cl)
+            surv_scores[mid] = (
+                le_v if rank_obj == "max_le" else (lle_v if rank_obj == "max_lle" else lle_v - cl_weight * cl)
+            )
         else:
             winner_id = mid
             if rank_obj == "max_le":
@@ -751,7 +1025,12 @@ def _build_smiles_admet_efficiency(
             assays[mid] = {"pIC50": pic, "logD": logd, "cl_int": cl}
             le_v = 1.37 * pic / heavy
             lle_v = pic - logd
-            surv_scores[mid] = le_v if rank_obj == "max_le" else (lle_v if rank_obj == "max_lle" else lle_v - cl_weight * cl)
+            surv_scores[mid] = (
+                le_v if rank_obj == "max_le" else (lle_v if rank_obj == "max_lle" else lle_v - cl_weight * cl)
+            )
+
+    heavy_by_id = {mid: mol["heavy_atoms"] for mid, mol in molecules.items()}
+    _admet_decoy_assays(rng, assays, heavy_by_id, roles, (le_cut, lle_cut, cl_cut))
 
     if rank_obj == "max_le":
         obj_phrase = "highest Ligand Efficiency (LE)"
@@ -791,6 +1070,7 @@ def _build_smiles_admet_efficiency(
             "rank_obj": rank_obj,
             "cl_weight": cl_weight,
             "survivor_scores": {k: round(v, 4) for k, v in surv_scores.items()},
+            "eligible": sorted(mid for mid, role in roles.items() if role != "fail_smiles"),
         },
     }
 
@@ -821,7 +1101,9 @@ def generate_v3_tasks(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Generate randomized Authentic Hard v3 5-family drug-discovery tasks.")
+    parser = argparse.ArgumentParser(
+        description="Generate randomized Authentic Hard v3 5-family drug-discovery tasks."
+    )
     parser.add_argument("--molecules", type=Path, required=True, help="Local ChEMBL SMILES JSONL/CSV.")
     parser.add_argument("--exclude-litmus", type=Path, default=None, help="Litmus val SMILES JSONL to exclude.")
     parser.add_argument("--split", choices=("train", "eval", "fresh"), default="train")

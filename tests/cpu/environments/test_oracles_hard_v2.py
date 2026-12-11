@@ -6,8 +6,10 @@ import json
 import math
 import random
 
+import pytest
+
 from halo.environments.tasks.drug_discovery_grader import drug_discovery_reward
-from halo.environments.tasks.litmus_grader import ANSWER_FORMATS, litmus_reward
+from halo.environments.tasks.litmus_grader import litmus_reward
 from scripts.environments.preparation.drug_discovery.build_unified_dataset import (
     _parse_webinstruct_row,
     build_instruction_following_rows,
@@ -44,7 +46,8 @@ def _solve_from_workbench(row: dict) -> tuple[str, int]:
 
     if fam == "ddb_database_screening":
         free = [
-            mid for mid, m in mols.items()
+            mid
+            for mid, m in mols.items()
             if m["mw"] <= 470 and m["tpsa"] <= 95 and m["rot_bonds"] <= 8 and not m["has_structural_alert"]
         ]
         calls = 0
@@ -69,8 +72,11 @@ def _solve_from_workbench(row: dict) -> tuple[str, int]:
         pat_by_core = {p["claimed_core"]: p for p in kb["patents"]}
         amend_by_id = {a["patent_id"]: a for a in kb["claim_amendments"]}
         fto = [
-            mid for mid, m in mols.items()
-            if not _patent_blocks_compound(m, pat_by_core[m["core_class"]], amend_by_id.get(pat_by_core[m["core_class"]]["patent_id"]), 2026)
+            mid
+            for mid, m in mols.items()
+            if not _patent_blocks_compound(
+                m, pat_by_core[m["core_class"]], amend_by_id.get(pat_by_core[m["core_class"]]["patent_id"]), 2026
+            )
         ]
         calls = 0
         clean = {}
@@ -95,7 +101,11 @@ def _solve_from_workbench(row: dict) -> tuple[str, int]:
                 and s["hepatic_tpm"] <= 30.0
                 and not s["essential_toxic_ko"]
             ):
-                scores[s["gene_symbol"]] = 0.35 * (g["gwas_neg_log10_p"] / 20.0) + 0.40 * abs(c["crispr_chronos"]) + 0.25 * g["tractability_score"]
+                scores[s["gene_symbol"]] = (
+                    0.35 * (g["gwas_neg_log10_p"] / 20.0)
+                    + 0.40 * abs(c["crispr_chronos"])
+                    + 0.25 * g["tractability_score"]
+                )
         return max(scores, key=lambda k: scores[k]), 0
 
     if fam == "ddb_cheminformatics":
@@ -127,7 +137,11 @@ def _solve_from_workbench(row: dict) -> tuple[str, int]:
         free = {}
         for vid, m in mols.items():
             ma, mb = m["mut_a"], m["mut_b"]
-            ep = epi.get((ma, mb)) or epi.get((mb, ma)) or {"ddg_bind_epistasis": 0.0, "ddg_fold_epistasis": 0.0, "expression_factor": 1.0}
+            ep = (
+                epi.get((ma, mb))
+                or epi.get((mb, ma))
+                or {"ddg_bind_epistasis": 0.0, "ddg_fold_epistasis": 0.0, "expression_factor": 1.0}
+            )
             bind = singles[ma]["ddg_bind_kcal"] + singles[mb]["ddg_bind_kcal"] + ep["ddg_bind_epistasis"]
             fold = singles[ma]["ddg_fold_kcal"] + singles[mb]["ddg_fold_kcal"] + ep["ddg_fold_epistasis"]
             expr = singles[ma]["expression_rel"] * singles[mb]["expression_rel"] * ep["expression_factor"]
@@ -158,14 +172,26 @@ def _solve_from_workbench(row: dict) -> tuple[str, int]:
         for mid in s2:
             calls += 1
             if assays[mid]["pIC50_on_target"] - assays[mid]["pIC50_off2"] >= 1.8:
-                scored[mid] = min(assays[mid]["pIC50_on_target"] - assays[mid]["pIC50_off1"], assays[mid]["pIC50_on_target"] - assays[mid]["pIC50_off2"])
+                scored[mid] = min(
+                    assays[mid]["pIC50_on_target"] - assays[mid]["pIC50_off1"],
+                    assays[mid]["pIC50_on_target"] - assays[mid]["pIC50_off2"],
+                )
         return max(scored, key=lambda k: scored[k]), calls
 
     if fam == "smdd_type1_pharmacophore_2d":
         rule = row["oracle_spec"]["rule_desc"]
         keys = (
-            "mw", "logp", "tpsa", "hbd", "hba", "rot_bonds",
-            "aromatic_rings", "has_heterocycle", "has_halogen", "has_amide", "has_sulfonamide",
+            "mw",
+            "logp",
+            "tpsa",
+            "hbd",
+            "hba",
+            "rot_bonds",
+            "aromatic_rings",
+            "has_heterocycle",
+            "has_halogen",
+            "has_amide",
+            "has_sulfonamide",
         )
         expr = rule
         for k in sorted(keys, key=len, reverse=True):
@@ -180,13 +206,19 @@ def _solve_from_workbench(row: dict) -> tuple[str, int]:
                 vx, vy, vz = r["direction_vec"]
                 n = math.sqrt(vx * vx + vy * vy + vz * vz)
                 d = r["ideal_contact_dist_A"]
-                lines.append(f"{ax + d * vx / n:.2f},{ay + d * vy / n:.2f},{az + d * vz / n:.2f},{r['conserved_ligand_contact']}")
+                lines.append(
+                    f"{ax + d * vx / n:.2f},{ay + d * vy / n:.2f},{az + d * vz / n:.2f},{r['conserved_ligand_contact']}"
+                )
         return "\n".join(lines), 0
 
     if fam == "smdd_type3_scaffold_hopping":
         free = [
-            mid for mid, m in mols.items()
-            if mid != "REF_LIGAND" and m["scaffold_similarity"] < 0.60 and m["morgan_tanimoto"] < 0.45 and m["mw"] <= 490
+            mid
+            for mid, m in mols.items()
+            if mid != "REF_LIGAND"
+            and m["scaffold_similarity"] < 0.60
+            and m["morgan_tanimoto"] < 0.45
+            and m["mw"] <= 490
         ]
         calls = 0
         s1 = []
@@ -209,7 +241,8 @@ def _solve_from_workbench(row: dict) -> tuple[str, int]:
     if fam == "smdd_type4_lead_optimization":
         ref = assays["REF_LEAD"]
         free = [
-            mid for mid, m in mols.items()
+            mid
+            for mid, m in mols.items()
             if mid != "REF_LEAD" and m["mw"] < 560 and m["tpsa"] < 130 and m["sa_score"] < 4.2 and m["pains_pass"]
         ]
         calls = 0
@@ -245,7 +278,8 @@ def _solve_from_workbench(row: dict) -> tuple[str, int]:
         f1 = next(f["exit_vector_xyz"] for f in kb["fragments"] if f["fragment_id"] == "FRAG_1")
         dist = math.dist(f0, f1)
         free = [
-            mid for mid, m in mols.items()
+            mid
+            for mid, m in mols.items()
             if mid.startswith("ASM_")
             and {"FRAG_0_CORE", "FRAG_1_CORE"}.issubset(set(m["matched_substructures"]))
             and m["steric_clash_score"] <= 0.15
@@ -288,12 +322,18 @@ def test_all_12_hard_v2_families_solvable_within_budget_and_not_bruteforceable()
         budget = wb.get("assay_budget")
         if budget is not None:
             total_cells = sum(len(panel) for k, panel in (wb.get("assays") or {}).items() if not k.startswith("REF_"))
-            assert total_cells > budget, f"{row['id']} ({row['task_family']}): brute force fits ({total_cells} <= {budget})"
-            assert calls <= budget, f"{row['id']} ({row['task_family']}): optimal solver needed {calls} > budget {budget}"
+            assert total_cells > budget, (
+                f"{row['id']} ({row['task_family']}): brute force fits ({total_cells} <= {budget})"
+            )
+            assert calls <= budget, (
+                f"{row['id']} ({row['task_family']}): optimal solver needed {calls} > budget {budget}"
+            )
 
         # Grade solved answer through real drug_discovery_reward
         if row["grading_mode"] == "litmus":
-            assert solved == row["answer"], f"{row['id']} ({row['task_family']}): solved={solved!r} != oracle={row['answer']!r}"
+            assert solved == row["answer"], (
+                f"{row['id']} ({row['task_family']}): solved={solved!r} != oracle={row['answer']!r}"
+            )
             fmt = row["answer_format"]
             wrapper = {
                 "fmt_07": f"\\boxed{{{solved}}}",
@@ -356,3 +396,7 @@ def test_webinstruct_mc_filter_rejects_missing_options_and_figure_refs():
     parsed = _parse_webinstruct_row(good_mc, rng, "stem", "wi")
     assert parsed is not None
     assert parsed["answer"] == "B"
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

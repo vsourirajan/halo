@@ -107,7 +107,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Goldilocks Pass@k filter, mix balancer, and contamination auditor.")
     parser.add_argument("--inputs", type=Path, nargs="+", required=True, help="Candidate JSONL files to merge.")
     parser.add_argument("--pass-rates", type=Path, default=None, help="Base Gemma 4 26B Pass@k JSONL.")
-    parser.add_argument("--eval-audit", type=Path, nargs="*", default=[], help="Eval JSONL files for 0%-overlap check.")
+    parser.add_argument(
+        "--eval-audit", type=Path, nargs="*", default=[], help="Eval JSONL files for 0%-overlap check."
+    )
     parser.add_argument("--target-total", type=int, default=3600)
     parser.add_argument("--max-subtype-share", type=float, default=0.12)
     parser.add_argument("--require-rdkit", action="store_true")
