@@ -7,6 +7,8 @@ import re
 from collections.abc import Callable
 from typing import Any
 
+from halo.rewards.graders.matching import extract_last_boxed
+
 FLOAT, BOOL, STRING = "float", "bool", "string"
 ANSWER_TYPES = (FLOAT, BOOL, STRING)
 
@@ -48,19 +50,161 @@ ANSWER_FORMATS: dict[str, re.Pattern[str]] = {
     "fmt_29": re.compile(r"Correct answer is\s*(.+)"),
     "fmt_30": re.compile(r"Final Answer:\s*(.+)"),
 }
+# Read by brace depth, since a LaTeX answer nests braces the formats' lazy ``\boxed\{(.+?)\}`` would cut.
+BOXED_FORMATS = ("fmt_07", "fmt_08")
+
+_LATEX_TEXT_COMMAND_RE = re.compile(r"\\(?:text|textrm|mathrm|mathbf|textbf|mbox|operatorname|unit)\s*\{([^{}]*)\}")
+_LATEX_THOUSANDS_RE = re.compile(r"(?<=\d)(?:,|\{,\}|\\,)(?=\d{3}(?!\d))")
+_LATEX_NOISE_RE = re.compile(r"\\(?:left|right|displaystyle)(?![A-Za-z])|\\[,;:! ]|\^\s*\{?\s*\\circ\s*\}?|\\%|[$~%°]")
+_LATEX_RELATION_RE = re.compile(r"=|\\approx(?![A-Za-z])|≈")
+_LATEX_INDEX_RE = re.compile(r"[\^_]\s*(?:\{[^{}]*\}|[-+]?\d+)")
+_UNSIGNED_NUMBER = re.compile(r"(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?")
+_MULTIPLY = ("\\times", "\\cdot", "*", "×", "·")
+_DIVIDE = ("\\div", "/", "÷")
+_IMPLICIT_FACTOR_STARTS = ("\\sqrt", "\\frac", "\\dfrac", "\\tfrac", "\\pi", "π", "(", "{")
+_JSON_ANSWER_RE = re.compile(r'"(?:final_)?answer"\s*:\s*(?:"([^"\n]*)"|([^\s,}"][^,}\n]*))')
+_STRING_MARKUP = "*_`'\" "
+_CHOICE_LETTER_RE = re.compile(r"[(\[]?([a-z])(?:[)\].:](?:\s.*)?)?", re.S)
 
 
 def _normalized(value: object) -> str:
     return re.sub(r"\s+", " ", str(value).strip().lower())
 
 
+class _LatexArithmetic:
+    """Recursive-descent reader of one arithmetic value written in LaTeX or plain text: numbers, ``+ - * / ^``,
+    ``\\times``/``\\cdot``/``\\div``, groups, ``\\frac``/``\\dfrac``/``\\tfrac``, ``\\sqrt[n]{}``, ``\\pi`` and
+    implicit products (``12\\sqrt{2}``). Raises ``ValueError`` on anything else, or on digits left after a unit."""
+
+    def __init__(self, text: str) -> None:
+        self.text, self.pos = text, 0
+
+    def read(self) -> float:
+        value = self._sum()
+        rest = _LATEX_INDEX_RE.sub("", self.text[self.pos :]).strip()
+        if any(char.isdigit() for char in rest) or rest[:1] in ("!", "\\", "^", "_", "."):
+            raise ValueError(f"{self.text!r} holds more than one value")
+        return value
+
+    def _skip_space(self) -> None:
+        while self.pos < len(self.text) and self.text[self.pos].isspace():
+            self.pos += 1
+
+    def _take(self, token: str) -> bool:
+        self._skip_space()
+        end = self.pos + len(token)
+        if not self.text.startswith(token, self.pos):
+            return False
+        if token[-1].isalpha() and end < len(self.text) and self.text[end].isalpha():
+            return False
+        self.pos = end
+        return True
+
+    def _expect(self, token: str) -> None:
+        if not self._take(token):
+            raise ValueError(f"expected {token!r} at {self.pos} of {self.text!r}")
+
+    def _sum(self) -> float:
+        value = self._product()
+        while True:
+            if self._take("+"):
+                value += self._product()
+            elif self._take("-"):
+                value -= self._product()
+            else:
+                return value
+
+    def _product(self) -> float:
+        value = self._signed()
+        while True:
+            if any(self._take(op) for op in _MULTIPLY):
+                value *= self._signed()
+            elif any(self._take(op) for op in _DIVIDE):
+                value /= self._signed()
+            elif any(self.text.startswith(op, self.pos) for op in _IMPLICIT_FACTOR_STARTS):
+                start = self.pos
+                try:
+                    value *= self._power()
+                except ValueError:
+                    # A trailing group that is no factor, such as ``(approx.)``, ends the value instead.
+                    self.pos = start
+                    return value
+            else:
+                return value
+
+    def _signed(self) -> float:
+        if self._take("-"):
+            return -self._signed()
+        if self._take("+"):
+            return self._signed()
+        return self._power()
+
+    def _power(self) -> float:
+        base = self._atom()
+        if self._take("^") or self._take("**"):
+            return math.pow(base, self._argument(whole_number=True))
+        return base
+
+    def _argument(self, *, whole_number: bool) -> float:
+        """A braced group, else a plain-text exponent (``10^-4``), else LaTeX's one-character argument (``\\frac12``)."""
+        if self._take("{"):
+            value = self._sum()
+            self._expect("}")
+            return value
+        if whole_number:
+            return self._signed()
+        if self.pos < len(self.text) and self.text[self.pos].isdigit():
+            self.pos += 1
+            return float(self.text[self.pos - 1])
+        return self._atom()
+
+    def _atom(self) -> float:
+        self._skip_space()
+        number = _UNSIGNED_NUMBER.match(self.text, self.pos)
+        if number is not None:
+            self.pos = number.end()
+            return float(number.group())
+        for opening, closing in (("(", ")"), ("{", "}")):
+            if self._take(opening):
+                value = self._sum()
+                self._expect(closing)
+                return value
+        if self._take("\\frac") or self._take("\\dfrac") or self._take("\\tfrac"):
+            numerator = self._argument(whole_number=False)
+            return numerator / self._argument(whole_number=False)
+        if self._take("\\sqrt"):
+            index = None
+            if self._take("["):
+                index = self._sum()
+                self._expect("]")
+            radicand = self._argument(whole_number=False)
+            return math.sqrt(radicand) if index is None else math.pow(radicand, 1.0 / index)
+        if self._take("\\pi") or self._take("π"):
+            return math.pi
+        raise ValueError(f"no value at {self.pos} of {self.text!r}")
+
+
+def _read_arithmetic(text: str) -> float | None:
+    """The one value an answer states after its last ``=``/``\\approx``, ``None`` when it states no single value."""
+    text = _LATEX_TEXT_COMMAND_RE.sub(r" \1 ", _LATEX_THOUSANDS_RE.sub("", text.replace("\N{MINUS SIGN}", "-")))
+    text = _LATEX_RELATION_RE.split(_LATEX_NOISE_RE.sub(" ", text))[-1]
+    try:
+        return _LatexArithmetic(text).read()
+    except (ValueError, ZeroDivisionError, OverflowError, RecursionError):
+        return None
+
+
 def _parse_numeric(text: str) -> float | None:
-    """The capture as a float, else its last number-like token."""
+    """The capture as a float, else as one arithmetic value (:class:`_LatexArithmetic`), else its last number-like
+    token."""
     text = text.strip()
     try:
         return float(text)
     except ValueError:
         pass
+    value = _read_arithmetic(text)
+    if value is not None:
+        return value
     numbers = _NUMBER.findall(text)
     return float(numbers[-1]) if numbers else None
 
@@ -97,7 +241,16 @@ def _rule_bool_eq(predicted, expected, **_) -> float:
 
 
 def _rule_string_eq(predicted, expected, **_) -> float:
-    return float(_normalized(predicted) == _normalized(expected))
+    """Markdown, quotes and a closing period around the answer are ignored; a one-letter choice also reads from
+    ``(D)``, ``D)`` or ``D: ...``."""
+    got = _normalized(str(predicted).strip(_STRING_MARKUP).rstrip(".").strip(_STRING_MARKUP))
+    want = _normalized(expected)
+    if got == want:
+        return 1.0
+    if len(want) == 1 and want.isalpha():
+        choice = _CHOICE_LETTER_RE.fullmatch(got)
+        return float(choice is not None and choice.group(1) == want)
+    return 0.0
 
 
 REWARD_RULES: dict[str, Callable[..., float]] = {
@@ -138,17 +291,25 @@ def extract_predicted_value(
     use_box_format: bool = False,
 ) -> float | str | None:
     """The last match of the row's ``output_regex``, else of its ``answer_format`` (``fmt_07`` boxed or ``fmt_00``
-    double parentheses when absent), parsed by ``parsing_type``; ``None`` when nothing matches."""
+    double parentheses when absent; a boxed format reads its last balanced box), else a JSON ``"answer"`` value,
+    parsed by ``parsing_type``; ``None`` when nothing matches. A Unicode minus reads as ``-`` and ``$`` is ignored."""
+    response = response.replace("\N{MINUS SIGN}", "-").replace("$", "")
     if output_regex is not None:
         pattern = re.compile(output_regex, re.S)
         if pattern.groups != 1:
             raise ValueError(f"Litmus output_regex={output_regex!r} needs exactly one capture group")
+        matches = pattern.findall(response.strip())
     else:
         name = answer_format or ("fmt_07" if use_box_format else "fmt_00")
         if name not in ANSWER_FORMATS:
             raise ValueError(f"Litmus answer_format={name!r} is not one of fmt_00..fmt_30")
-        pattern = ANSWER_FORMATS[name]
-    matches = pattern.findall(response.strip())
+        if name in BOXED_FORMATS:
+            boxed = extract_last_boxed(response)
+            matches = [] if boxed is None else [boxed]
+        else:
+            matches = ANSWER_FORMATS[name].findall(response.strip())
+    if not matches:
+        matches = _JSON_ANSWER_RE.findall(response)
     if not matches:
         return None
     last = matches[-1]
@@ -180,4 +341,6 @@ def litmus_reward(
         rule_name, params = _DEFAULT_RULE[answer_type], {}
     if rule_name not in REWARD_RULES:
         raise ValueError(f"Litmus reward rule {rule_name!r} is not one of {sorted(REWARD_RULES)}")
-    return float(REWARD_RULES[rule_name](predicted, expected, **{"rel_tol": float_rel_tol, "abs_tol": float_abs_tol, **params}))
+    return float(
+        REWARD_RULES[rule_name](predicted, expected, **{"rel_tol": float_rel_tol, "abs_tol": float_abs_tol, **params})
+    )

@@ -34,7 +34,9 @@ def _play(answer: str):
         if "The task has ended" in seen:
             fire = call(toolbox.FIRE, name="a", delivered=answer, shortfalls="none", category="met", score=9)
             return Turn(calls=(fire,))
-        return Turn(text=f"It is \\boxed{{{answer}}}") if "Report from a" in seen else Turn(calls=(call(toolbox.WAIT),))
+        return (
+            Turn(text=f"It is \\boxed{{{answer}}}") if "Report from a" in seen else Turn(calls=(call(toolbox.WAIT),))
+        )
 
     def chemist(messages):
         if has_acted(messages):

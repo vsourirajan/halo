@@ -7,8 +7,8 @@ import functools
 import json
 from typing import Any
 
-from halo.config_validation import require_finite
-from halo.environments.episodes.episode_keys import ANSWER_KEY, COMPLETED_KEY
+from halo.config_validation import require_bool, require_finite
+from halo.environments.episodes.episode_keys import ANSWER_KEY, COMPLETED_KEY, SOLVE_RATE_KEY
 from halo.environments.episodes.episode_scoring import EpisodeGrade
 from halo.environments.episodes.messages import Trajectory
 from halo.environments.protocols.native_tool_use import NativeToolUseEnvironment
@@ -34,6 +34,7 @@ EXTRA_CONTRACT_FIELDS = ("grading_mode", "min_f1", "distance_tol")
 CONTRACT_FIELDS = (*LITMUS_CONTRACT_FIELDS, *EXTRA_CONTRACT_FIELDS)
 
 _MAX_KB_ROWS_RETURNED = 25
+_ALL_OR_NOTHING_MODES = ("litmus", "interaction_points_3d", "instruction_following", "json_schema")
 
 
 def _parse_json_field(value: Any, name: str) -> Any:
@@ -123,7 +124,9 @@ def _query_assay(mol_id: str, assay_name: str) -> str:
         else:
             mids.append(resolved_m)
     if missing_mids:
-        raise ValueError(f"Unknown mol_id(s)={missing_mids} in assay panel. Available IDs: {sorted(assays.keys())[:20]}")
+        raise ValueError(
+            f"Unknown mol_id(s)={missing_mids} in assay panel. Available IDs: {sorted(assays.keys())[:20]}"
+        )
 
     aname_raw = assay_name.strip()
     if aname_raw.lower() == "list":
@@ -144,11 +147,15 @@ def _query_assay(mol_id: str, assay_name: str) -> str:
                 else:
                     req.append(resolved_a)
             if missing_a:
-                raise ValueError(f"Unknown assay_name(s)={missing_a} for {mid}. Available assays: {sorted(panel.keys())}")
+                raise ValueError(
+                    f"Unknown assay_name(s)={missing_a} for {mid}. Available assays: {sorted(panel.keys())}"
+                )
         else:
             resolved_a = _resolve_key_ci(panel, aname_raw)
             if resolved_a is None:
-                raise ValueError(f"Unknown assay_name={aname_raw!r} for {mid}. Available assays: {sorted(panel.keys())}")
+                raise ValueError(
+                    f"Unknown assay_name={aname_raw!r} for {mid}. Available assays: {sorted(panel.keys())}"
+                )
             req = [resolved_a]
         pairs.extend((mid, a) for a in req)
 
@@ -201,13 +208,13 @@ def _query_knowledge_base(table: str, query: str = "") -> str:
         raise ValueError(f"Unknown table={tname!r}. Available tables: {sorted(kb.keys())}")
 
     data = kb[tname]
-    needle = query.strip().lower()
+    terms = [term.strip().lower() for term in query.split(",") if term.strip()]
+
+    def _hit(text: str) -> bool:
+        return any(term in text for term in terms)
+
     if isinstance(data, list):
-        rows = (
-            [row for row in data if needle in json.dumps(row, sort_keys=True).lower()]
-            if needle
-            else list(data)
-        )
+        rows = [row for row in data if _hit(json.dumps(row, sort_keys=True).lower())] if terms else list(data)
         return json.dumps(
             {
                 "table": tname,
@@ -217,12 +224,10 @@ def _query_knowledge_base(table: str, query: str = "") -> str:
             }
         )
     if isinstance(data, dict):
-        if not needle:
+        if not terms:
             return json.dumps({"table": tname, "entries": data})
         matched = {
-            k: v
-            for k, v in data.items()
-            if needle in str(k).lower() or needle in json.dumps(v, sort_keys=True).lower()
+            k: v for k, v in data.items() if _hit(str(k).lower()) or _hit(json.dumps(v, sort_keys=True).lower())
         }
         return json.dumps({"table": tname, "total_matches": len(matched), "entries": matched})
     return json.dumps({"table": tname, "value": data})
@@ -299,7 +304,10 @@ def build_drug_discovery_tools(calc_timeout: float = SANDBOX_DEFAULT_TIMEOUT) ->
                 ToolParameter(
                     name="query",
                     type="string",
-                    description="Optional case-insensitive substring filter over rows (empty returns all rows).",
+                    description=(
+                        "Optional case-insensitive substring filter over rows; comma-separated terms return rows "
+                        "matching any of them (empty returns all rows)."
+                    ),
                     required=False,
                 ),
             ],
@@ -357,17 +365,22 @@ class DrugDiscoveryEnvironment(NativeToolUseEnvironment):
         calc_timeout: float = SANDBOX_DEFAULT_TIMEOUT,
         tool_success_reward: float = 0.0,
         tool_error_penalty: float = 0.05,
+        workbench_tools: bool = True,
         **kwargs,
     ):
+        """``workbench_tools: false`` grades the same contracts closed-book, offering no tools."""
         require_finite(
             type(self).__name__,
             gt=0,
             calc_timeout=calc_timeout,
         )
+        require_bool(type(self).__name__, workbench_tools=workbench_tools)
         self.float_rel_tol = float(float_rel_tol)
         self.float_abs_tol = float(float_abs_tol)
         super().__init__(
-            tool_registry=build_drug_discovery_tools(calc_timeout=calc_timeout),
+            tool_registry=build_drug_discovery_tools(calc_timeout=calc_timeout)
+            if workbench_tools
+            else NativeToolRegistry(),
             tool_success_reward=tool_success_reward,
             tool_error_penalty=tool_error_penalty,
             **kwargs,
@@ -419,7 +432,12 @@ class DrugDiscoveryEnvironment(NativeToolUseEnvironment):
         )
 
     def rollout_metrics(self, trajectory: Trajectory) -> dict[str, float]:
+        """A Litmus or 3D interaction-point episode is solved only at full credit; a partial predicate score has no
+        verdict, so an evaluator's own threshold decides it."""
         metrics = super().rollout_metrics(trajectory)
+        mode = (trajectory.info.get("drug_discovery_contract") or {}).get("grading_mode")
+        if mode in _ALL_OR_NOTHING_MODES and "reward/objective" in metrics:
+            metrics[SOLVE_RATE_KEY] = float(metrics["reward/objective"] >= 1.0)
         cache = trajectory.info.get("assay_queries_cache") or {}
         metrics["drug_discovery/assay_queries_used"] = float(len(cache))
         wb = trajectory.info.get("drug_discovery_workbench") or {}

@@ -12,7 +12,12 @@ from halo.environments.tasks.litmus_grader import litmus_reward, resolve_contrac
 # (response tail, expected_answer, row contract, reward NeMo-Gym's verifier gave) from its example_rollouts.jsonl.
 _GYM_ROLLOUTS = [
     ("((1))", "1", {"property_type": "fragment", "use_box_format": False}, 1.0),
-    ("Answer: Carboxyl group (carboxylic acid).", "carboxylic acid", {"answer_type": "string", "answer_format": "fmt_18"}, 0.0),
+    (
+        "Answer: Carboxyl group (carboxylic acid).",
+        "carboxylic acid",
+        {"answer_type": "string", "answer_format": "fmt_18"},
+        0.0,
+    ),
     (
         "approximately\n\n\\[\n\\boxed{18.02\\ \\text{g/mol}}\n\\]",
         "18.02",
@@ -49,6 +54,58 @@ def test_tolerances_and_windows():
     relative = {**float_row, "match": {"rule": "rel_window", "rel_tol": 0.01}}
     assert litmus_reward("\\boxed{100.9}", "100", relative) == 1.0
     assert litmus_reward("\\boxed{101.1}", "100", relative) == 0.0
+
+
+_ONE_PERCENT = {"rule": "rel_window", "rel_tol": 0.01}
+
+
+@pytest.mark.parametrize(
+    ("response", "answer_format", "expected", "match", "reward"),
+    [
+        ("\\boxed{12\\sqrt{2}}", "fmt_07", "16.97", _ONE_PERCENT, 1.0),
+        ("\\boxed{12\\sqrt{3}}", "fmt_07", "16.97", _ONE_PERCENT, 0.0),
+        ("\\boxed{2}", "fmt_07", "16.97", _ONE_PERCENT, 0.0),
+        ("\\boxed{\\frac{1}{2}}", "fmt_07", "0.5", None, 1.0),
+        ("((-\\dfrac{3}{4}))", "fmt_00", "-0.75", None, 1.0),
+        ("\\boxed{-14/117}", "fmt_07", "-0.1197", _ONE_PERCENT, 1.0),
+        ("(Answer: 3.3 \\times 10^{-4})", "fmt_01", "3.3e-4", _ONE_PERCENT, 1.0),
+        ("[[2\\pi]]", "fmt_05", "6.2832", _ONE_PERCENT, 1.0),
+        ("\\boxed{\\sqrt[3]{27}}", "fmt_07", "3", {"rule": "exact"}, 1.0),
+        ("\\boxed{x = \\frac{\\sqrt{3}}{2} \\approx 0.866}", "fmt_07", "0.866", None, 1.0),
+        ("<final_answer>1,250 J</final_answer>", "fmt_15", "1250", {"rule": "exact"}, 1.0),
+        ("Final Answer: 9.8 m/s^2", "fmt_30", "9.8", None, 1.0),
+        ("\\boxed{3 \\text{ or } 5}", "fmt_07", "3", {"rule": "exact"}, 0.0),
+        ("Final Answer: 10 \\text{ and } -2.25", "fmt_30", "7.75", _ONE_PERCENT, 0.0),
+    ],
+)
+def test_a_latex_answer_is_read_as_one_value_not_its_last_number(response, answer_format, expected, match, reward):
+    row = {"answer_type": "float", "answer_format": answer_format, "match": match}
+    assert litmus_reward(response, expected, row) == reward
+
+
+_FINAL_ANSWER_REGEX = r"Final Answer:\s*\*{0,2}([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)"
+
+
+@pytest.mark.parametrize(
+    ("response", "row", "expected", "reward"),
+    [
+        ("Final Answer: −0.27", {"answer_type": "float", "output_regex": _FINAL_ANSWER_REGEX}, "-0.27", 1.0),
+        ("Final Answer: $3.5$", {"answer_type": "float", "output_regex": _FINAL_ANSWER_REGEX}, "3.5", 1.0),
+        ("Final Answer: −0.27", {"answer_type": "float", "output_regex": _FINAL_ANSWER_REGEX}, "0.27", 0.0),
+        ('```json\n{"answer": 110.93}\n```', {"answer_type": "float", "answer_format": "fmt_07"}, "110.93", 1.0),
+        ('{"answer": "C"}', {"answer_type": "string", "answer_format": "fmt_04"}, "C", 1.0),
+        ('The answer is C. {"answer": "B"}', {"answer_type": "string", "answer_format": "fmt_04"}, "C", 0.0),
+        ("[Answer: D.]", {"answer_type": "string", "answer_format": "fmt_04"}, "D", 1.0),
+        ("[Answer: **D**]", {"answer_type": "string", "answer_format": "fmt_04"}, "D", 1.0),
+        ("Final Answer: (D) gene A returns to rest", {"answer_type": "string", "answer_format": "fmt_30"}, "D", 1.0),
+        ("Final Answer: D) gene A returns to rest", {"answer_type": "string", "answer_format": "fmt_30"}, "D", 1.0),
+        ("Final Answer: Definitely B", {"answer_type": "string", "answer_format": "fmt_30"}, "D", 0.0),
+        ("Final Answer: D or B", {"answer_type": "string", "answer_format": "fmt_30"}, "D", 0.0),
+        ("[Answer: NONE.]", {"answer_type": "string", "answer_format": "fmt_04"}, "NONE", 1.0),
+    ],
+)
+def test_format_noise_around_a_correct_answer_still_scores(response, row, expected, reward):
+    assert litmus_reward(response, expected, row) == reward
 
 
 def test_a_legacy_bool_row_parses_as_a_number_and_matches_rounded():

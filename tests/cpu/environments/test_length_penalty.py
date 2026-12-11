@@ -14,7 +14,6 @@ from halo.environments.registry import build_environment
 from halo.environments.rollout_config import RolloutConfig
 from halo.environments.rollouts.episode_loop import TurnGeneration
 
-
 _LITMUS_CTX = {"answer": "A", "answer_type": "string", "answer_format": "fmt_07"}
 
 
@@ -156,3 +155,7 @@ def test_length_penalty_integrates_with_organization_drug_discovery():
     assert math.isclose(metrics["reward/length_penalty"], -0.1)
     assert math.isclose(played.trajectory.total_reward, 0.9)
     assert metrics["org/critical_path_tokens"] == 200.0
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

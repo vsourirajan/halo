@@ -3,7 +3,6 @@ target threshold up to a saturation ceiling, optionally gated to correct episode
 nudged toward premature empty answers."""
 
 from collections.abc import Mapping
-from typing import Any
 
 from halo.config_validation import present, require_bool, require_finite, require_int
 from halo.environments.episodes.episode_scoring import EpisodeGrade

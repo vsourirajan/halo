@@ -139,6 +139,16 @@ def test_closed_book_litmus_passthrough_refuses_workbench_tools():
     assert env.rollout_metrics(done.trajectory)["reward/objective"] == 1.0
 
 
+def test_predicate_f1_gives_full_credit_above_chance_and_little_to_near_constant_rules():
+    molecules = [{"id": f"A{i}", "active": True, "features": {"x": i}} for i in range(10)]
+    molecules += [{"id": f"I{i}", "active": False, "features": {"x": 10 + i}} for i in range(10)]
+    # 9 of 10 actives and 2 of 10 inactives predicted active: F1 0.857, balanced accuracy 0.85.
+    decent = "def is_active(mol):\n    return 1 <= mol['x'] <= 11\n"
+    assert grade_predicate_f1(decent, molecules) == pytest.approx(0.8571, abs=1e-3)
+    near_constant = "def is_active(mol):\n    return mol['x'] < 19\n"
+    assert grade_predicate_f1(near_constant, molecules) < 0.2
+
+
 def test_smdd_type1_predicate_eval_and_ast_guard():
     good_code = "def is_active(mol):\n    return mol['hbd'] >= 2 and mol['aromatic_rings'] >= 2\n"
     train_metrics = evaluate_predicate_on_molecules(good_code, _PREDICATE_TRAIN)
@@ -185,6 +195,64 @@ def test_smdd_type2_interaction_points_3d_matching():
         {"grading_mode": "interaction_points_3d", "distance_tol": 1.5},
     )
     assert score == 1.0
+
+
+def test_interaction_points_are_solved_only_when_every_site_matches():
+    expected = [
+        {"x": 10.0, "y": 2.0, "z": -3.0, "type": "Donor"},
+        {"x": 14.5, "y": 5.0, "z": 0.5, "type": "Aromatic"},
+        {"x": 8.0, "y": 6.0, "z": 1.0, "type": "Hydrophobic"},
+    ]
+    context = {"grading_mode": "interaction_points_3d", "distance_tol": 1.5, "answer": json.dumps(expected)}
+    for response, objective, solved in (
+        ("14.2,5.1,0.4,Aromatic\n8.5,6.2,1.1,Hydrophobic\n10.3,2.0,-2.8,Donor", 1.0, 1.0),
+        ("14.2,5.1,0.4,Aromatic\n8.5,6.2,1.1,Cation\n10.3,2.0,-2.8,Donor", 2 / 3, 0.0),
+    ):
+        env = build_environment("drug_discovery", {})
+        ids, _ = env.reset(["Map the pocket."], [context])
+        metrics = env.rollout_metrics(env.step(ids, [response], [{}])[0].trajectory)
+        assert metrics["reward/objective"] == pytest.approx(objective)
+        assert metrics["outcome/solve_rate"] == solved
+
+
+def test_knowledge_base_query_matches_any_comma_separated_term():
+    env = build_environment("drug_discovery", {})
+    context = {"answer": "US-202", "answer_type": "string", "workbench": json.dumps(_DMTA_WORKBENCH)}
+    ids, _ = env.reset(["Check the patents."], [context])
+    calls = [_tool_call("query_knowledge_base", "k1", table="patents", query="US-101, acetanilide")]
+    step = env.step(ids, [""], [{"tool_calls": calls}])[0]
+    result = json.loads(step.trajectory.messages[-1].content)
+    assert result["total_matches"] == 2
+
+
+@pytest.mark.parametrize(
+    ("response", "answer_format", "expected", "score"),
+    [
+        ("((PAT_04, pyrazole, 7.98))", "fmt_00", "PAT_04", 1.0),
+        (
+            "<final_answer>\nCompound Identifier: SAR_02\npIC50_on_target: 8.1\nDelta: 2.9\n</final_answer>",
+            "fmt_15",
+            "SAR_02",
+            1.0,
+        ),
+        ("so the lead is \\boxed{\\,\\text{CHEM_06}\\,}", "fmt_07", "CHEM_06", 1.0),
+        ("the lead is \\boxed{\\text{CMPD\\_06}}", "fmt_07", "CMPD_06", 1.0),
+        ("((CMPD\\_06, QED 0.91))", "fmt_00", "CMPD_06", 1.0),
+        ("the lead is \\boxed{\\text{CMPD\\_07}}", "fmt_07", "CMPD_06", 0.0),
+        ("[Answer: HIT_10]", "fmt_04", "HIT_08", 0.0),
+        ("((CMPD_02 or CMPD_03, both QED 0.85))", "fmt_00", "CMPD_02", 0.0),
+        ("CMPD_03 has the best QED, so ((the third compound))", "fmt_00", "CMPD_03", 0.0),
+    ],
+)
+def test_candidate_id_answers_grade_the_named_id_not_the_whole_wrapper(response, answer_format, expected, score):
+    contract = {"grading_mode": "litmus", "answer_type": "string", "answer_format": answer_format, "match": None}
+    assert drug_discovery_reward(response, expected, contract) == score
+
+
+def test_candidate_id_fallback_leaves_non_id_answers_to_the_contract():
+    contract = {"grading_mode": "litmus", "answer_type": "string", "answer_format": "fmt_04", "match": None}
+    assert drug_discovery_reward("[Answer: NLRP3 is the target]", "NLRP3", contract) == 0.0
+    assert drug_discovery_reward("[Answer: NLRP3]", "NLRP3", contract) == 1.0
 
 
 def test_organization_swarm_plays_drug_discovery_workbench_end_to_end():

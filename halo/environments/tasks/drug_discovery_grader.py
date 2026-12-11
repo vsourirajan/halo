@@ -1,5 +1,6 @@
-"""In-process stdlib-only graders for drug-discovery tasks: Litmus answer contracts, AST-guarded 2D pharmacophore
-predicates (SMDD Type 1), and 3D pharmacophoric interaction points (SMDD Type 2)."""
+"""In-process graders for drug-discovery tasks: Litmus answer contracts, AST-guarded 2D pharmacophore predicates
+(SMDD Type 1), 3D pharmacophoric interaction points (SMDD Type 2), and the instruction-following and JSON-schema rows
+mixed in beside them."""
 
 from __future__ import annotations
 
@@ -10,17 +11,22 @@ import re
 from typing import Any
 
 from halo.environments.sandbox.inprocess import evaluate_predicate_sandboxed
-from halo.environments.tasks.litmus_grader import litmus_reward
+from halo.environments.tasks.instruction_following import instruction_following_reward
+from halo.environments.tasks.litmus_grader import ANSWER_FORMATS, BOXED_FORMATS, litmus_reward
+from halo.environments.tasks.structured_output import json_schema_reward
+from halo.rewards.graders.matching import extract_last_boxed
 
 INTERACTION_TYPES = frozenset({"donor", "acceptor", "aromatic", "hydrophobic", "cation", "anion"})
 PREDICATE_FN_NAMES = ("is_active", "check_pharmacophore")
-GRADING_MODES = ("litmus", "predicate_f1", "interaction_points_3d")
+GRADING_MODES = ("litmus", "predicate_f1", "interaction_points_3d", "instruction_following", "json_schema")
 
 _CODE_BLOCK_RE = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.S | re.I)
-_POINT_LINE_RE = re.compile(
-    r"(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*([A-Za-z]+)"
-)
+_POINT_LINE_RE = re.compile(r"(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*([A-Za-z]+)")
 _PREDICATE_EVAL_TIMEOUT_S = 2.0
+_FULL_CREDIT_BALANCED_ACCURACY = 0.75
+# A workbench candidate ID (CMPD_03, HIT_10, OPT_05, ...): the answer of every selection task.
+_CANDIDATE_ID_RE = re.compile(r"([A-Z]+)_\d+")
+_LATEX_SPACING_RE = re.compile(r"\\[,;:! ]|\\(?:text|mathrm|mathbf|textbf)\b|[{}$*`]")
 
 
 def extract_python_code(text: str) -> str:
@@ -94,8 +100,9 @@ def grade_predicate_f1(
     min_f1: float | None = None,
     timeout: float = _PREDICATE_EVAL_TIMEOUT_S,
 ) -> float:
-    """Chance-corrected held-out F1 in ``[0, 1]`` (``f1 * max(0, 2 * balanced_accuracy - 1)``), or binary 1/0 if
-    ``min_f1`` is set; 0.0 on error or degenerate constant predictions (``return True`` / ``return False``)."""
+    """Held-out F1 in ``[0, 1]``, scaled down only near chance: full F1 once balanced accuracy reaches
+    ``_FULL_CREDIT_BALANCED_ACCURACY``, linearly to 0 at 0.5. Binary 1/0 if ``min_f1`` is set; 0.0 on error or
+    constant predictions (``return True`` / ``return False``)."""
     if not held_out_molecules:
         return 0.0
     metrics = evaluate_predicate_on_molecules(response, held_out_molecules, timeout=timeout)
@@ -103,8 +110,8 @@ def grade_predicate_f1(
         return 0.0
     if metrics["tp"] == 0 or metrics["tn"] == 0:
         return 0.0
-    youden_j = max(0.0, 2.0 * float(metrics["balanced_accuracy"]) - 1.0)
-    score = float(metrics["f1"]) * youden_j
+    above_chance = (float(metrics["balanced_accuracy"]) - 0.5) / (_FULL_CREDIT_BALANCED_ACCURACY - 0.5)
+    score = float(metrics["f1"]) * min(1.0, max(0.0, above_chance))
     return float(score >= min_f1) if min_f1 is not None else score
 
 
@@ -147,9 +154,7 @@ def grade_interaction_points_3d(
     if not predicted:
         return 0.0
 
-    targets = [
-        (float(p["x"]), float(p["y"]), float(p["z"]), str(p["type"]).strip().lower()) for p in expected_points
-    ]
+    targets = [(float(p["x"]), float(p["y"]), float(p["z"]), str(p["type"]).strip().lower()) for p in expected_points]
     n_target = len(targets)
     k = min(len(predicted), n_target)
 
@@ -169,6 +174,25 @@ def grade_interaction_points_3d(
     return best_matches / n_target
 
 
+def grade_candidate_id(response: str, expected: str, row_contract: dict[str, Any]) -> float:
+    """1.0 when the row's answer wrapper names exactly one candidate ID of the expected answer's prefix and it is the
+    expected one, whatever the prompt asked to report beside it; 0.0 otherwise, including several candidates named.
+    A LaTeX-escaped underscore (``CMPD\\_06``) reads as the ID."""
+    match = _CANDIDATE_ID_RE.fullmatch(expected.strip())
+    if match is None:
+        return 0.0
+    name = row_contract.get("answer_format") or ("fmt_07" if row_contract.get("use_box_format") else "fmt_00")
+    if name in BOXED_FORMATS:
+        body = extract_last_boxed(response)
+    else:
+        found = ANSWER_FORMATS[name].findall(response.strip())
+        body = found[-1] if found else None
+    if body is None:
+        return 0.0
+    named = set(re.findall(rf"\b{match.group(1)}_\d+\b", _LATEX_SPACING_RE.sub(" ", body.replace("\\_", "_"))))
+    return float(named == {expected.strip()})
+
+
 def drug_discovery_reward(
     response: str,
     expected: Any,
@@ -177,16 +201,23 @@ def drug_discovery_reward(
     float_rel_tol: float = 1e-6,
     float_abs_tol: float = 1e-6,
 ) -> float:
-    """Dispatch grading by ``grading_mode``: ``litmus`` (default), ``predicate_f1``, or ``interaction_points_3d``."""
+    """Dispatch grading by ``grading_mode``: ``litmus`` (default), ``predicate_f1``, ``interaction_points_3d``,
+    ``instruction_following`` (``expected`` holds the row's ``instruction_id_list`` and ``kwargs``) or ``json_schema``
+    (``expected`` is the schema). A ``litmus`` row whose answer is a workbench candidate ID that the contract's match
+    misses falls back to :func:`grade_candidate_id`, since those prompts ask for the ID together with the values behind
+    it."""
     mode = row_contract.get("grading_mode") or "litmus"
     if mode == "litmus":
-        return litmus_reward(
+        score = litmus_reward(
             response,
             expected,
             row_contract,
             float_rel_tol=float_rel_tol,
             float_abs_tol=float_abs_tol,
         )
+        if score < 1.0 and row_contract.get("answer_type") == "string" and isinstance(expected, str):
+            score = max(score, grade_candidate_id(response, expected, row_contract))
+        return score
     if mode == "predicate_f1":
         held_out = json.loads(expected) if isinstance(expected, str) else expected
         min_f1 = row_contract.get("min_f1")
@@ -195,4 +226,9 @@ def drug_discovery_reward(
         points = json.loads(expected) if isinstance(expected, str) else expected
         tol = float(row_contract.get("distance_tol", 1.5))
         return grade_interaction_points_3d(response, points, distance_tol=tol)
+    if mode == "instruction_following":
+        spec = json.loads(expected) if isinstance(expected, str) else expected
+        return instruction_following_reward(response, spec["instruction_id_list"], spec["kwargs"])
+    if mode == "json_schema":
+        return json_schema_reward(response, expected)
     raise ValueError(f"Unknown drug_discovery grading_mode={mode!r}; expected one of {GRADING_MODES}")
