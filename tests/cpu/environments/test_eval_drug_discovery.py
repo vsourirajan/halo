@@ -1,27 +1,25 @@
 #!/usr/bin/env python
 """Offline unit tests for the 3-seed Gemma 4 drug-discovery eval harness and Modal runner (no live API calls)."""
 
+import asyncio
 import py_compile
 import sys
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 from halo.environments.rollout_config import RolloutConfig
+from scripts.environments.inference import eval_drug_discovery
 
-_REPO_ROOT = Path(__file__).resolve().parents[3]
-_INFER_DIR = _REPO_ROOT / "scripts/environments/inference"
-
-
-def _import_eval_module():
-    if str(_INFER_DIR) not in sys.path:
-        sys.path.insert(0, str(_INFER_DIR))
-    import eval_drug_discovery  # type: ignore[import-not-found]
-
-    return eval_drug_discovery
+_INFER_DIR = Path(__file__).resolve().parents[3] / "scripts/environments/inference"
 
 
 def test_gemma4_model_card_sampling_defaults(monkeypatch):
-    mod = _import_eval_module()
-    monkeypatch.setattr(sys, "argv", ["eval_drug_discovery.py", "--model", "google/gemma-4-26B-A4B-it", "--dataset", "d.jsonl"])
+    mod = eval_drug_discovery
+    monkeypatch.setattr(
+        sys, "argv", ["eval_drug_discovery.py", "--model", "google/gemma-4-26B-A4B-it", "--dataset", "d.jsonl"]
+    )
     args = mod.parse_args()
     assert args.temperature == 1.0
     assert args.top_p == 0.95
@@ -32,7 +30,7 @@ def test_gemma4_model_card_sampling_defaults(monkeypatch):
 
 
 def test_build_eval_extra_body_includes_top_k_and_per_request_seed():
-    mod = _import_eval_module()
+    mod = eval_drug_discovery
     rollout = RolloutConfig(
         model_name="google/gemma-4-26B-A4B-it",
         temperature=1.0,
@@ -47,7 +45,7 @@ def test_build_eval_extra_body_includes_top_k_and_per_request_seed():
 
 
 def test_aggregate_seed_runs_computes_exact_mean_std_and_buckets():
-    mod = _import_eval_module()
+    mod = eval_drug_discovery
     runs = [
         {
             "seed": 42,
@@ -101,3 +99,50 @@ def test_aggregate_seed_runs_computes_exact_mean_std_and_buckets():
 
 def test_eval_modal_compiles_cleanly():
     py_compile.compile(str(_INFER_DIR / "eval_modal.py"), doraise=True)
+
+
+def test_episode_binds_the_turn_caps_and_counts_every_generated_token(monkeypatch):
+    mod = eval_drug_discovery
+    bound = {}
+
+    class _Env:
+        reasoning_effort = None
+
+        def get_tools_schema(self):
+            return []
+
+        def rollout_metrics(self, trajectory):
+            return {"reward/objective": 1.0}
+
+    async def _generate_turn(call, rollout, **_):
+        return mod.TurnGeneration(text="", tool_calls=[], reasoning="", tokens=1000)
+
+    async def _play_episode(env, prompt, ctx, effort, request_turn, rollout, **_):
+        bound["caps"] = effort.turn_caps(0)
+        for _ in range(3):
+            await request_turn([], rollout, effort)
+        return SimpleNamespace(trajectory=SimpleNamespace(total_reward=1.0))
+
+    monkeypatch.setattr(mod, "generate_turn", _generate_turn)
+    monkeypatch.setattr(mod, "play_episode", _play_episode)
+    rollout = RolloutConfig(
+        max_tokens=8192, max_thinking_tokens=6144, max_answer_tokens=2048, max_episode_tokens=32768
+    )
+    summary = asyncio.run(
+        mod._run_single_seed(
+            [{"id": "r0", "prompt": "p", "answer": "a"}],
+            env=_Env(),
+            client=None,
+            rollout=rollout,
+            seed=42,
+            budget=None,
+            success_threshold=0.8,
+            max_workers=1,
+        )
+    )
+    assert bound["caps"] == {"max_tokens": 8192, "max_thinking_tokens": 6144}
+    assert summary["mean_completion_tokens"] == 3000
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

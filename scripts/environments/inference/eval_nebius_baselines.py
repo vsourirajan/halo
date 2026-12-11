@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 """Multi-seed (mean@k & pass@k) evaluator for ``DrugDiscoveryEnvironment`` against Nebius Token Factory
-(or any OpenAI-compatible chat-completions API) without requiring torch/vLLM.
+(or any OpenAI-compatible chat-completions API); no local inference engine is needed.
 
 Matches ``eval_drug_discovery.py``'s exact grading contract (``DrugDiscoveryEnvironment``, ``success_threshold=0.8``),
 preserves ``reasoning_content`` across multi-turn rollouts, supports incremental JSONL checkpointing/resume, and
@@ -14,14 +14,14 @@ import asyncio
 import json
 import os
 import statistics
-import sys
 import time
-import types
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
 from openai import APIConnectionError, APIStatusError, APITimeoutError, AsyncOpenAI, RateLimitError
+
+from halo.environments.tasks.drug_discovery import CONTRACT_FIELDS, WORKBENCH_FIELD, DrugDiscoveryEnvironment
 
 DEFAULT_NEBIUS_BASE_URL = "https://api.tokenfactory.nebius.com/v1"
 
@@ -32,33 +32,6 @@ SYSTEM_PROMPT = (
     "When a task is closed-book with no workbench data, answer directly without calling workbench lookup tools. "
     "Once you have verified your answer, reply directly in the exact requested format."
 )
-
-
-def _load_drug_discovery_env_cls():
-    """Import ``DrugDiscoveryEnvironment`` on CPU-only hosts without torch/transformers/numpy."""
-    try:
-        from halo.environments.tasks.drug_discovery import CONTRACT_FIELDS, WORKBENCH_FIELD, DrugDiscoveryEnvironment
-
-        return DrugDiscoveryEnvironment, CONTRACT_FIELDS, WORKBENCH_FIELD
-    except ModuleNotFoundError:
-        repo_root = Path(__file__).resolve().parents[3]
-        if str(repo_root) not in sys.path:
-            sys.path.insert(0, str(repo_root))
-        if "halo" not in sys.modules:
-            pkg = types.ModuleType("halo")
-            pkg.__path__ = [str(repo_root / "halo")]
-            sys.modules["halo"] = pkg
-        if "numpy" not in sys.modules:
-            np_stub = types.ModuleType("numpy")
-            np_stub.ndarray = object
-            sys.modules["numpy"] = np_stub
-        if "transformers" not in sys.modules:
-            tf_stub = types.ModuleType("transformers")
-            tf_stub.AutoTokenizer = object
-            sys.modules["transformers"] = tf_stub
-        from halo.environments.tasks.drug_discovery import CONTRACT_FIELDS, WORKBENCH_FIELD, DrugDiscoveryEnvironment
-
-        return DrugDiscoveryEnvironment, CONTRACT_FIELDS, WORKBENCH_FIELD
 
 
 def _load_env_file(path: Path) -> None:
@@ -370,7 +343,6 @@ def aggregate_records(records: list[dict[str, Any]], seeds: list[int]) -> dict[s
 
 
 async def run_eval(args: argparse.Namespace) -> dict[str, Any]:
-    env_cls, contract_fields, workbench_field = _load_drug_discovery_env_cls()
     with Path(args.dataset).open(encoding="utf-8") as fh:
         rows = [json.loads(line) for line in fh if line.strip()]
     if args.num_examples and args.num_examples > 0:
@@ -406,7 +378,7 @@ async def run_eval(args: argparse.Namespace) -> dict[str, Any]:
         timeout=args.request_timeout,
         max_retries=0,
     )
-    env = env_cls(max_turns=args.max_turns)
+    env = DrugDiscoveryEnvironment(max_turns=args.max_turns)
     sem = asyncio.Semaphore(args.max_concurrency)
     lock = asyncio.Lock()
 
@@ -437,8 +409,8 @@ async def run_eval(args: argparse.Namespace) -> dict[str, Any]:
                 client,
                 env,
                 row,
-                contract_fields=contract_fields,
-                workbench_field=workbench_field,
+                contract_fields=CONTRACT_FIELDS,
+                workbench_field=WORKBENCH_FIELD,
                 row_idx=idx,
                 seed=seed,
                 model=args.model,
@@ -460,7 +432,7 @@ async def run_eval(args: argparse.Namespace) -> dict[str, Any]:
                     acc = sum(r["solved"] for r in vals) / max(1, len(vals))
                     errs = sum(r["error"] is not None for r in vals)
                     print(
-                        f"  [{args.model}] {done_jobs}/{total_jobs} ({100*done_jobs/total_jobs:.1f}%) "
+                        f"  [{args.model}] {done_jobs}/{total_jobs} ({100 * done_jobs / total_jobs:.1f}%) "
                         f"running_acc={acc:.4f} errs={errs} elapsed={elapsed:.1f}s",
                         flush=True,
                     )
@@ -471,9 +443,7 @@ async def run_eval(args: argparse.Namespace) -> dict[str, Any]:
         await client.close()
 
     valid_ids = {str(r.get("id", i)) for i, r in enumerate(rows)}
-    final_records = [
-        rec for (s, rid), rec in completed.items() if s in args.seeds and rid in valid_ids
-    ]
+    final_records = [rec for (s, rid), rec in completed.items() if s in args.seeds and rid in valid_ids]
     report = {
         "model": args.model,
         "dataset": str(args.dataset),
@@ -492,12 +462,14 @@ async def run_eval(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Multi-seed (mean@k & pass@k) Nebius API evaluator for DrugDiscoveryEnvironment.")
+    p = argparse.ArgumentParser(
+        description="Multi-seed (mean@k & pass@k) Nebius API evaluator for DrugDiscoveryEnvironment."
+    )
     p.add_argument("--model", required=True)
     p.add_argument("--dataset", required=True)
     p.add_argument("--base_url", default=DEFAULT_NEBIUS_BASE_URL)
     p.add_argument("--api_key", default=None)
-    p.add_argument("--env_file", type=Path, default=Path("/Users/vaibhavsourirajan/Documents/Programming/halo_competition/halo-private/.env"))
+    p.add_argument("--env_file", type=Path, default=None)
     p.add_argument("--seeds", type=int, nargs="+", default=[42, 43, 44])
     p.add_argument("--temperature", type=float, default=0.6)
     p.add_argument("--top_p", type=float, default=0.95)

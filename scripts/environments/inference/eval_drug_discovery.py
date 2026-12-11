@@ -28,13 +28,15 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
+from datasets import load_dataset
 from openai import APIStatusError, AsyncOpenAI
+from transformers import AutoTokenizer
 
 from halo.environments.episodes.episode_keys import ANSWER_KEY, solve_verdict
 from halo.environments.episodes.reasoning_effort import EpisodeEffort, bind_episode_effort
 from halo.environments.organizations.environment import BUDGET_KEY
 from halo.environments.registry import build_environment
-from halo.environments.rollout_config import RolloutConfig
+from halo.environments.rollout_config import RolloutConfig, find_reasoning_end_ids, resolve_reasoning_end_token_id
 from halo.environments.rollouts.engine_wire import (
     capture_request_fields,
     generation_control_fields,
@@ -54,8 +56,6 @@ def load_eval_rows(dataset: str, split: str = "test", num_examples: int = 0) -> 
         with path.open(encoding="utf-8") as fh:
             rows = [json.loads(line) for line in fh if line.strip()]
     else:
-        from datasets import load_dataset
-
         ds = load_dataset(dataset, split=split)
         rows = [dict(r) for r in ds]
     return rows[:num_examples] if num_examples and num_examples > 0 else rows
@@ -70,22 +70,6 @@ def build_eval_extra_body(rollout: RolloutConfig, level: str | None, *, request_
 
 def _is_terminal(exc: BaseException) -> bool:
     return not (isinstance(exc, APIStatusError) and is_engine_fault(exc.status_code, exc.message))
-
-
-def _completion_tokens_of(trajectory: Any, metrics: dict[str, float]) -> int:
-    if "org/output_tokens" in metrics:
-        return int(round(metrics["org/output_tokens"]))
-    total = 0
-    for msg in trajectory.messages:
-        if msg.role != "assistant":
-            continue
-        if msg.token_ids:
-            total += len(msg.token_ids)
-        elif msg.reasoning_tokens is not None:
-            total += int(msg.reasoning_tokens) + max(1, len(msg.content or "") // 4)
-        else:
-            total += max(1, (len(msg.content or "") + len(msg.thinking or "")) // 4)
-    return total
 
 
 def aggregate_seed_runs(seed_summaries: list[dict[str, Any]]) -> dict[str, Any]:
@@ -113,7 +97,9 @@ def aggregate_seed_runs(seed_summaries: list[dict[str, Any]]) -> dict[str, Any]:
     sources = sorted({src for s in seed_summaries for src in s.get("by_source", {})})
     by_source = {
         src: {
-            "accuracy": _mean_std([float(s["by_source"][src]["accuracy"]) for s in seed_summaries if src in s["by_source"]]),
+            "accuracy": _mean_std(
+                [float(s["by_source"][src]["accuracy"]) for s in seed_summaries if src in s["by_source"]]
+            ),
             "mean_reward": _mean_std(
                 [float(s["by_source"][src]["mean_reward"]) for s in seed_summaries if src in s["by_source"]]
             ),
@@ -125,7 +111,9 @@ def aggregate_seed_runs(seed_summaries: list[dict[str, Any]]) -> dict[str, Any]:
     families = sorted({fam for s in seed_summaries for fam in s.get("by_family", {})})
     by_family = {
         fam: {
-            "accuracy": _mean_std([float(s["by_family"][fam]["accuracy"]) for s in seed_summaries if fam in s["by_family"]]),
+            "accuracy": _mean_std(
+                [float(s["by_family"][fam]["accuracy"]) for s in seed_summaries if fam in s["by_family"]]
+            ),
             "count": seed_summaries[0]["by_family"][fam]["count"],
         }
         for fam in families
@@ -165,8 +153,16 @@ async def _run_single_seed(
             if budget is not None:
                 ctx[BUDGET_KEY] = budget
 
-            effort = bind_episode_effort(ctx, env, max_tokens=rollout.max_tokens)
+            effort = bind_episode_effort(
+                ctx,
+                env,
+                max_tokens=rollout.max_tokens,
+                max_thinking_tokens=rollout.max_thinking_tokens,
+                max_episode_tokens=rollout.max_episode_tokens,
+                max_answer_tokens=rollout.max_answer_tokens,
+            )
             turn_counter = 0
+            generated = 0
 
             async def _request_turn(
                 messages: list[dict[str, Any]],
@@ -174,7 +170,7 @@ async def _run_single_seed(
                 req_effort: EpisodeEffort,
                 tools: list[dict[str, Any]] | None = None,
             ) -> TurnGeneration:
-                nonlocal turn_counter
+                nonlocal turn_counter, generated
                 turn_idx = turn_counter
                 turn_counter += 1
                 req_seed = seed * 100_000 + index * 100 + turn_idx
@@ -195,13 +191,15 @@ async def _run_single_seed(
                     )
                     return turn_from_chat_completion(completion.model_dump(), req_rollout)
 
-                return await generate_turn(
+                gen = await generate_turn(
                     _call,
                     req_rollout,
                     retry_on=(APIStatusError,),
                     giveup=_is_terminal,
                     log_prefix=f"eval seed={seed} idx={index}",
                 )
+                generated += gen.tokens
+                return gen
 
             t0 = time.monotonic()
             try:
@@ -219,10 +217,10 @@ async def _run_single_seed(
                 traj = played.trajectory
                 metrics = env.rollout_metrics(traj)
                 objective = float(metrics.get("reward/objective", traj.total_reward))
-                solved = solve_verdict(traj, success_threshold=success_threshold)
+                solved = solve_verdict(metrics)
                 if solved is None:
                     solved = objective >= success_threshold
-                comp_tok = _completion_tokens_of(traj, metrics)
+                comp_tok = generated
                 crit_tok = int(round(metrics.get("org/critical_path_tokens", comp_tok)))
                 return {
                     "id": row.get("id", str(index)),
@@ -298,7 +296,9 @@ async def _run_single_seed(
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="3-seed Gemma 4 evaluator for drug_discovery / organization(drug_discovery).")
+    p = argparse.ArgumentParser(
+        description="3-seed Gemma 4 evaluator for drug_discovery / organization(drug_discovery)."
+    )
     p.add_argument("--model", required=True, help="Served model name (base or fine-tuned checkpoint).")
     p.add_argument("--base_url", default="http://localhost:8000/v1", help="OpenAI-compatible vLLM base URL.")
     p.add_argument("--api_key", default=None, help="Optional API key (defaults to EMPTY for local vLLM).")
@@ -306,16 +306,26 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--split", default="test", help="HF dataset split (ignored for local JSONL).")
     p.add_argument("--num_examples", type=int, default=0, help="Cap examples (0 = all).")
     p.add_argument("--env_mode", choices=("organization", "direct"), default="organization")
-    p.add_argument("--budget", type=int, default=0, help="Specialist budget under organization mode (0=solo, 3=swarm).")
+    p.add_argument(
+        "--budget", type=int, default=0, help="Specialist budget under organization mode (0=solo, 3=swarm)."
+    )
     p.add_argument("--max_turns", type=int, default=24, help="Episode turn cap.")
     p.add_argument("--max_agent_turns", type=int, default=10, help="Per-agent turn cap under organization mode.")
-    p.add_argument("--time_cap_seconds", type=float, default=1800.0, help="Derived latency cap (s) under organization.")
+    p.add_argument(
+        "--time_cap_seconds", type=float, default=1800.0, help="Derived latency cap (s) under organization."
+    )
     p.add_argument("--seeds", type=int, nargs="+", default=[42, 43, 44], help="Evaluation seeds (default: 42 43 44).")
     # Gemma 4 official model-card defaults
     p.add_argument("--temperature", type=float, default=1.0)
     p.add_argument("--top_p", type=float, default=0.95)
     p.add_argument("--top_k", type=int, default=64)
     p.add_argument("--max_tokens", type=int, default=4096)
+    p.add_argument("--max_thinking_tokens", type=int, default=None, help="Per-turn reasoning cap, as training's.")
+    p.add_argument("--max_answer_tokens", type=int, default=None, help="Per-turn room past the reasoning cap.")
+    p.add_argument("--max_episode_tokens", type=int, default=None, help="Episode output budget, as training's.")
+    p.add_argument("--reasoning_end_token", default="<channel|>", help="Marker the server forces at the cap.")
+    p.add_argument("--tokenizer", default=None, help="Tokenizer path; resolves --reasoning_end_token under a cap.")
+    p.add_argument("--max_length_cutoff_recoveries", type=int, default=None, help="Cut turns retried per episode.")
     p.add_argument("--request_timeout", type=float, default=300.0)
     p.add_argument("--success_threshold", type=float, default=0.8)
     p.add_argument("--max_workers", type=int, default=32)
@@ -339,18 +349,38 @@ def main() -> None:
             },
         )
     else:
-        env = build_environment("drug_discovery", {"max_turns": args.max_turns})
+        recoveries = (
+            {}
+            if args.max_length_cutoff_recoveries is None
+            else {"max_length_cutoff_recoveries": args.max_length_cutoff_recoveries}
+        )
+        env = build_environment("drug_discovery", {"max_turns": args.max_turns, **recoveries})
 
+    capped = args.max_thinking_tokens is not None or args.max_answer_tokens is not None
+    reasoning_end_token_id = None
+    if capped:
+        if args.tokenizer is None:
+            raise SystemExit("a thinking cap needs --tokenizer to resolve --reasoning_end_token")
+        tokenizer = AutoTokenizer.from_pretrained(args.tokenizer)
+        reasoning_end_token_id = resolve_reasoning_end_token_id(
+            find_reasoning_end_ids(tokenizer, args.reasoning_end_token)
+        )
     rollout = RolloutConfig(
         model_name=args.model,
         temperature=args.temperature,
         top_p=args.top_p,
         top_k=args.top_k,
         max_tokens=args.max_tokens,
+        max_thinking_tokens=args.max_thinking_tokens,
+        max_answer_tokens=args.max_answer_tokens,
+        max_episode_tokens=args.max_episode_tokens,
+        reasoning_end_token_id=reasoning_end_token_id,
         request_timeout=args.request_timeout,
         capture_token_ids=True,
     )
-    client = build_openai_client(base_url=args.base_url, api_key_override=args.api_key or os.environ.get("OPENAI_API_KEY", "EMPTY"))
+    client = build_openai_client(
+        base_url=args.base_url, api_key_override=args.api_key or os.environ.get("OPENAI_API_KEY", "EMPTY")
+    )
 
     async def _run_all() -> list[dict[str, Any]]:
         summaries = []
@@ -384,6 +414,11 @@ def main() -> None:
             "top_p": args.top_p,
             "top_k": args.top_k,
             "max_tokens": args.max_tokens,
+            "max_thinking_tokens": args.max_thinking_tokens,
+            "max_answer_tokens": args.max_answer_tokens,
+            "max_episode_tokens": args.max_episode_tokens,
+            "max_turns": args.max_turns,
+            "max_agent_turns": args.max_agent_turns if args.env_mode == "organization" else None,
         },
         **aggregate_seed_runs(seed_summaries),
     }
