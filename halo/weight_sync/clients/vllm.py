@@ -48,6 +48,8 @@ _STRICT_TOOL_CALLING_KEY = "VLLM_ENFORCE_STRICT_TOOL_CALLING"
 # Without it the server registers no runtime adapter route, and a load answers 404.
 _RUNTIME_LORA_KEY = "VLLM_ALLOW_RUNTIME_LORA_UPDATING"
 _TOKEN_ID_PREFIX = "token_id:"
+# The runtime patch that applies a delta push (HALO_WEIGHT_SYNC_DELTA), as the identity row names it.
+DELTA_SYNC_PATCH = "halo_runtime_delta_sync"
 
 
 class VLLMWeightSyncClient(WeightSyncClientBase):
@@ -145,6 +147,12 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
         "a model that is part old weights and part new, with any layer that straddled the last chunk "
         "boundary materialized from UNINITIALIZED storage by the layerwise reload"
     )
+    MISSING_PATCH_EFFECTS = {
+        DELTA_SYNC_PATCH: (
+            "without it a delta push (HALO_WEIGHT_SYNC_DELTA) reaches the stock loader as unknown names. Mount Halo's "
+            "runtime vLLM patches first on PYTHONPATH."
+        ),
+    }
     LAUNCH_FACTS = {
         "tensor_parallel_size": ("parallel_config", "tensor_parallel_size"),
         "data_parallel_size": ("parallel_config", "data_parallel_size"),

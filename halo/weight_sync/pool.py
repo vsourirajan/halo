@@ -64,6 +64,8 @@ class WeightSyncPool:
         self._reconnect_lock = threading.Lock()
         # Servers known to have restarted whose client still holds the old peer's communicator.
         self._restarted_urls: set[str] = set()
+        # Clients replaced since formation; a delta push needs every server on the weights the trainer last pushed.
+        self.reconnects = 0
         # One chunk at a time goes out behind the gather, in order.
         self._background_sender = ThreadPoolExecutor(max_workers=1, thread_name_prefix="weight-sync-send")
         self._chunk_in_flight: Future | None = None
@@ -453,3 +455,4 @@ class WeightSyncPool:
         for name, snapshot in buffered:
             client.buffer_param(name, snapshot)
         self._clients[index] = client
+        self.reconnects += 1

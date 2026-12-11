@@ -27,6 +27,7 @@ _RUNTIME_PATCHES: dict[str, tuple[str, ...]] = {
         "halo_runtime_token_carry",
     ),
     "vllm.entrypoints.openai.chat_completion.serving": ("halo_runtime_flat_top_logprobs",),
+    "vllm.distributed.weight_transfer.nccl_engine": ("halo_runtime_delta_sync",),
     "vllm.v1.worker.gpu.sample.logprob": ("halo_runtime_split_logprobs",),
     "vllm.renderers.online_renderer": ("halo_runtime_token_carry",),
     "vllm.renderers.hf": ("halo_runtime_token_carry",),

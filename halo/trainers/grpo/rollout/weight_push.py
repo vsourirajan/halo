@@ -23,7 +23,7 @@ from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase, nam
 from halo.distributed.fsdp import reshard_fsdp2_modules
 from halo.distributed.lora_fold import lora_folded_data
 from halo.distributed.tensor_parallel.plain_params import hand_sliced_suffixes, iter_hand_sliced_full
-from halo.env import env_flag, weight_sync_dense_gather_mb, weight_sync_gather_ahead
+from halo.env import env_flag, weight_sync_delta, weight_sync_dense_gather_mb, weight_sync_gather_ahead
 from halo.model_loading.dtype import has_packed_quantized_params
 from halo.models.attention.gpt_oss_sinks import SinksPolicy, neutralized_gpt_oss_sinks, stamped_sinks_policy
 from halo.models.fp8_rollout import Fp8RolloutPlan, RolloutWeightPrecision, fp8_rollout_refusal
@@ -47,6 +47,7 @@ from halo.runtime.consensus import DeferredRankFailure, barrier_on_exit
 from halo.runtime.dtensor import materialize_dtensor
 from halo.runtime.ranks import is_global_main_process
 from halo.weight_sync.chunking import WEIGHT_SYNC_CHUNK_BYTES
+from halo.weight_sync.delta import build_delta_entry, delta_push
 from halo.weight_sync.registry import resolve_weight_sync_client
 
 logger = logging.getLogger(__name__)
@@ -397,6 +398,27 @@ def _reject_balancing_state(model: torch.nn.Module) -> None:
         )
 
 
+def _reject_delta_push(
+    model: torch.nn.Module, backend: str, precision: RolloutWeightPrecision, ep_layers, config
+) -> None:
+    """A delta push sends bf16 parameter bits into vLLM unchanged, so nothing pushed may be computed or cast."""
+    if not weight_sync_delta():
+        return
+    reasons = []
+    if backend != "vllm":
+        reasons.append(f"rollout_backend {backend!r}")
+    if precision != "bf16":
+        reasons.append(f"rollout_weight_precision {precision!r}")
+    if is_peft_model(model) or any(layer.has_expert_lora for layer in ep_layers.values()):
+        reasons.append("LoRA adapters")
+    if any(param.dtype != torch.bfloat16 for param in model.parameters()):
+        reasons.append("non-bf16 parameters")
+    if any(_engine_loaded_buffer_attrs(layer, config) for layer in ep_layers.values()):
+        reasons.append("engine-loaded buffers")
+    if reasons:
+        raise ValueError(f"HALO_WEIGHT_SYNC_DELTA cannot push {', '.join(reasons)}. Unset it for this run.")
+
+
 def reject_unsyncable_model(
     model: torch.nn.Module, backend: str, precision: RolloutWeightPrecision = "bf16", *, adapter_sync: bool = False
 ) -> None:
@@ -407,6 +429,7 @@ def reject_unsyncable_model(
     _reject_engine_fit(model, backend, ep_layers, adapter_sync=adapter_sync)
     config = getattr(unwrap_framework_wrappers(model), "config", None)
     _reject_unquantizable_rollout(config, backend, precision)
+    _reject_delta_push(model, backend, precision, ep_layers, config)
     _reject_balancing_state(model)
 
 
@@ -422,10 +445,13 @@ class _HubForwarder:
         peft_prefix: str | None,
         guard: DeferredRankFailure,
         fp8_plan: Fp8RolloutPlan | None = None,
+        *,
+        delta: bool = False,
     ):
         self._client = client
         self._guard = guard
         self._fp8_plan = fp8_plan
+        self._delta = delta
         self._ep_layers = ep_layers
         self._peft_prefix = peft_prefix
         self._held: dict[str, torch.Tensor] = {}
@@ -480,7 +506,13 @@ class _HubForwarder:
             self._emit(hub_name, hub_tensor)
 
     def _emit(self, hub_name: str, tensor: torch.Tensor) -> None:
-        """Under block-FP8 rollouts a selected weight goes out as the fp8 values and scales the server stores."""
+        """Under block-FP8 rollouts a selected weight goes out as the fp8 values and scales the server stores; under a
+        delta push ``tensor`` is the hub tensor's XOR mask, which goes out as its flipped positions or not at all."""
+        if self._delta:
+            entry = build_delta_entry(hub_name, tensor)
+            if entry is not None:
+                self._client.update_named_param(*entry, owned=True)
+            return
         if self._fp8_plan is None:
             self._client.update_named_param(hub_name, tensor)
             return
@@ -661,7 +693,8 @@ def gather_and_send_weights(
     """COLLECTIVE. A send can fail on the forwarding rank alone, so each runs under a deferred failure: a rank raising
     mid-loop would leave every peer blocked in the next gather until the watchdog fires. The caller closes the
     update. ``fold_adapters=False`` sends the frozen base alone, for an engine that serves the adapters apart.
-    ``precision="fp8_block"`` quantizes the selected weights after the adapters are folded."""
+    ``precision="fp8_block"`` quantizes the selected weights after the adapters are folded. Under
+    ``HALO_WEIGHT_SYNC_DELTA`` a push after the first gathers the shards' XOR against the last push instead."""
     # Read the shards the optimizer steps, not the unsharded copies a forward can leave registered.
     reshard_fsdp2_modules(model)
     guard = DeferredRankFailure("weight-sync push to the rollout engine")
@@ -669,17 +702,29 @@ def gather_and_send_weights(
     # Live EP layers, not has_ep_group: ep_size==1 is still EP-wrapped.
     ep_layers = dict(named_ep_layers(model))
     fp8_plan = Fp8RolloutPlan.for_config(base_transformers_model(model).config) if precision == "fp8_block" else None
-    forwarder = (
-        guard.run(partial(_HubForwarder, sender, model, ep_layers, model.prefix if peft else None, guard, fp8_plan))
-        if sender
-        else None
-    )
     # Out of place, not PEFT's merge/unmerge, whose bf16 unmerge misses the frozen base by a rounding step.
     folds = lora_fold_targets(model) if fold_adapters else {}
-    _send_ep_expert_weights(ep_layers, forwarder, guard)
-    _send_engine_loaded_buffers(ep_layers, forwarder, getattr(base_transformers_model(model), "config", None))
-    _send_dense_weights(model, ep_layers, forwarder, folds)
-    guard.reject()
+    with delta_push(model, sender) as delta:
+        forwarder = (
+            guard.run(
+                partial(
+                    _HubForwarder,
+                    sender,
+                    model,
+                    ep_layers,
+                    model.prefix if peft else None,
+                    guard,
+                    fp8_plan,
+                    delta=delta,
+                )
+            )
+            if sender
+            else None
+        )
+        _send_ep_expert_weights(ep_layers, forwarder, guard)
+        _send_engine_loaded_buffers(ep_layers, forwarder, getattr(base_transformers_model(model), "config", None))
+        _send_dense_weights(model, ep_layers, forwarder, folds)
+        guard.reject()
 
 
 def _finish_and_close(sender: WeightSyncSender) -> None:
