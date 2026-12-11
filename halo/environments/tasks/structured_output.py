@@ -18,10 +18,14 @@ def strict_schema(schema: Any) -> Any:
     while stack:
         node = stack.pop()
         if isinstance(node, dict):
-            if "properties" in node:
-                node["required"] = list(node["properties"])
+            props = node.get("properties")
+            if isinstance(props, dict):
+                node["required"] = list(props)
                 node["additionalProperties"] = False
-            stack.extend(node.values())
+                stack.extend(props.values())
+                stack.extend(v for k, v in node.items() if k != "properties")
+            else:
+                stack.extend(node.values())
         elif isinstance(node, list):
             stack.extend(node)
     return schema

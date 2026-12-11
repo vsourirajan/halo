@@ -31,6 +31,16 @@ def test_strict_schema_requires_every_listed_property_and_forbids_others():
     assert _SCHEMA["required"] == ["name"]
 
 
+def test_strict_schema_does_not_corrupt_a_property_named_properties():
+    schema = {"type": "object", "properties": {"properties": {"type": "string"}, "id": {"type": "integer"}}}
+    strict = strict_schema(schema)
+    assert strict["required"] == ["properties", "id"]
+    assert strict["additionalProperties"] is False
+    assert "required" not in strict["properties"]
+    assert "additionalProperties" not in strict["properties"]
+    assert json_schema_reward(json.dumps({"properties": "ok", "id": 1}), schema) == 1.0
+
+
 @pytest.mark.parametrize(
     ("response", "reward"),
     [

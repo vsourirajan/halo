@@ -181,12 +181,20 @@ def grade_candidate_id(response: str, expected: str, row_contract: dict[str, Any
     match = _CANDIDATE_ID_RE.fullmatch(expected.strip())
     if match is None:
         return 0.0
-    name = row_contract.get("answer_format") or ("fmt_07" if row_contract.get("use_box_format") else "fmt_00")
-    if name in BOXED_FORMATS:
-        body = extract_last_boxed(response)
-    else:
-        found = ANSWER_FORMATS[name].findall(response.strip())
+    output_regex = row_contract.get("output_regex")
+    if output_regex is not None:
+        pattern = re.compile(output_regex, re.S)
+        if pattern.groups != 1:
+            raise ValueError(f"Litmus output_regex={output_regex!r} needs exactly one capture group")
+        found = pattern.findall(response.strip())
         body = found[-1] if found else None
+    else:
+        name = row_contract.get("answer_format") or ("fmt_07" if row_contract.get("use_box_format") else "fmt_00")
+        if name in BOXED_FORMATS:
+            body = extract_last_boxed(response)
+        else:
+            found = ANSWER_FORMATS[name].findall(response.strip())
+            body = found[-1] if found else None
     if body is None:
         return 0.0
     named = set(re.findall(rf"\b{match.group(1)}_\d+\b", _LATEX_SPACING_RE.sub(" ", body.replace("\\_", "_"))))

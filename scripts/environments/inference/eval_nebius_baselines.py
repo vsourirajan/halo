@@ -21,6 +21,7 @@ from typing import Any
 
 from openai import APIConnectionError, APIStatusError, APITimeoutError, AsyncOpenAI, RateLimitError
 
+from halo.environments.episodes.episode_keys import solve_verdict
 from halo.environments.tasks.drug_discovery import CONTRACT_FIELDS, WORKBENCH_FIELD, DrugDiscoveryEnvironment
 
 DEFAULT_NEBIUS_BASE_URL = "https://api.tokenfactory.nebius.com/v1"
@@ -174,13 +175,16 @@ async def _eval_episode(
             if outcome.done or outcome.truncated:
                 metrics = env.rollout_metrics(outcome.trajectory)
                 objective = float(metrics.get("reward/objective", outcome.trajectory.total_reward))
+                solved = solve_verdict(metrics)
+                if solved is None:
+                    solved = objective >= success_threshold
                 return {
                     "seed": seed,
                     "id": str(row.get("id", row_idx)),
                     "source": str(row.get("source", "default")),
                     "task_family": str(row.get("task_family", "default")),
                     "objective": round(objective, 6),
-                    "solved": bool(objective >= success_threshold),
+                    "solved": bool(solved),
                     "turns": turns,
                     "tool_calls": float(metrics.get("episode/tool_calls", 0.0)),
                     "prompt_tokens": prompt_tokens,
@@ -193,13 +197,16 @@ async def _eval_episode(
         traj = env.get_trajectories(ids)[0]
         metrics = env.rollout_metrics(traj)
         objective = float(metrics.get("reward/objective", traj.total_reward))
+        solved = solve_verdict(metrics)
+        if solved is None:
+            solved = objective >= success_threshold
         return {
             "seed": seed,
             "id": str(row.get("id", row_idx)),
             "source": str(row.get("source", "default")),
             "task_family": str(row.get("task_family", "default")),
             "objective": round(objective, 6),
-            "solved": bool(objective >= success_threshold),
+            "solved": bool(solved),
             "turns": turns,
             "tool_calls": float(metrics.get("episode/tool_calls", 0.0)),
             "prompt_tokens": prompt_tokens,

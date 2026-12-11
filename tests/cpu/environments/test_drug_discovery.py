@@ -255,6 +255,17 @@ def test_candidate_id_fallback_leaves_non_id_answers_to_the_contract():
     assert drug_discovery_reward("[Answer: NLRP3]", "NLRP3", contract) == 1.0
 
 
+def test_candidate_id_fallback_honors_output_regex():
+    contract = {
+        "grading_mode": "litmus",
+        "answer_type": "string",
+        "output_regex": r"<id>(.*?)</id>",
+        "match": None,
+    }
+    assert drug_discovery_reward("<id>CMPD_06 (LE=0.41)</id>", "CMPD_06", contract) == 1.0
+    assert drug_discovery_reward("((CMPD_06))", "CMPD_06", contract) == 0.0
+
+
 def test_organization_swarm_plays_drug_discovery_workbench_end_to_end():
     """CEO hires two specialists who split assay & patent checks across the shared in-process workbench."""
     context = {

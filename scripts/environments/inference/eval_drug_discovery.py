@@ -337,6 +337,8 @@ def main() -> None:
     args = parse_args()
     rows = load_eval_rows(args.dataset, split=args.split, num_examples=args.num_examples)
     if args.env_mode == "organization":
+        if args.max_length_cutoff_recoveries is not None:
+            raise SystemExit("--max_length_cutoff_recoveries applies only under --env_mode direct")
         env = build_environment(
             "organization",
             {
@@ -419,6 +421,7 @@ def main() -> None:
             "max_episode_tokens": args.max_episode_tokens,
             "max_turns": args.max_turns,
             "max_agent_turns": args.max_agent_turns if args.env_mode == "organization" else None,
+            "max_length_cutoff_recoveries": args.max_length_cutoff_recoveries,
         },
         **aggregate_seed_runs(seed_summaries),
     }
