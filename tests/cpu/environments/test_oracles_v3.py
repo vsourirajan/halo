@@ -4,6 +4,7 @@ and strict logical-integrity round-trip guard."""
 
 import json
 import math
+import random
 
 import pytest
 
@@ -12,9 +13,11 @@ from scripts.environments.preparation.drug_discovery.nebius_synthesize import va
 from scripts.environments.preparation.drug_discovery.oracles import load_molecule_pool
 from scripts.environments.preparation.drug_discovery.oracles_v3 import (
     V3_TASK_FAMILIES,
+    _admet_decoy_assays,
     _centroid_shortcuts,
     _has_nitrile,
     _projection_shortcuts,
+    _sar_split,
     generate_v3_tasks,
 )
 from scripts.environments.preparation.drug_discovery.scaffolds import (
@@ -367,6 +370,79 @@ def test_selection_and_induction_tasks_defeat_their_shortcuts():
 
     rules = [r["oracle_spec"]["rule_desc"] for r in by_family["pharmacophore_sar_induction"]]
     assert len(set(rules)) >= 0.9 * len(rules)
+
+
+def test_sar_split_does_not_recycle_train_near_misses_when_fresh_negatives_exist():
+    """When a clause has fewer than 4 near misses, TE must use fresh negatives instead of recycling TR near misses."""
+    pool = []
+    for i in range(60):
+        # 25 actives (mw>=300, logp>=2.0), 3 near-misses on clause 0, 3 near-misses on clause 1, 29 other inactives.
+        if i < 25:
+            mw, logp = 350.0 + i, 3.0 + (i % 5) * 0.2
+        elif i < 28:
+            mw, logp = 220.0 + i, 3.2
+        elif i < 31:
+            mw, logp = 360.0 + i, 0.8
+        else:
+            mw, logp = 200.0 + i, 0.5 + (i % 4) * 0.2
+        pool.append(
+            {
+                "smiles": f"C{'C' * (i % 20)}N{i}",
+                "mw": mw,
+                "logp": logp,
+                "tpsa": 60.0 + (i % 10) * 5.0,
+                "hbd": i % 3,
+                "hba": 2 + (i % 5),
+                "rot_bonds": 2 + (i % 6),
+                "aromatic_rings": 1 + (i % 3),
+                "has_heterocycle": bool(i % 2),
+                "has_halogen": bool(i % 3 == 0),
+                "has_amide": bool(i % 4 == 0),
+                "has_sulfonamide": bool(i % 5 == 0),
+            }
+        )
+    for seed in range(10):
+        _, train_mols, test_mols = _sar_split(random.Random(seed), pool, n_train_half=8, n_test_half=8)
+        train_smiles = {m["smiles"] for m in train_mols}
+        test_smiles = {m["smiles"] for m in test_mols}
+        assert train_smiles.isdisjoint(test_smiles), f"seed={seed}: train/test SMILES overlap"
+
+
+def test_admet_decoy_assays_keeps_fail_lle_above_le_cut():
+    """Potent-LLE decoy scaling must not lower fail_lle's pIC50 below its LE gate on heavy molecules."""
+    le_cut, lle_cut, cl_cut = 0.32, 4.2, 24.0
+    for seed in range(50):
+        roles = {
+            "CMPD_01": "winner",
+            "CMPD_02": "runner",
+            "CMPD_03": "fail_lle",
+            "CMPD_04": "fail_le1",
+            "CMPD_05": "fail_le2",
+            "CMPD_06": "fail_smiles",
+            "CMPD_07": "fail_smiles",
+        }
+        heavy = {
+            "CMPD_01": 15,
+            "CMPD_02": 16,
+            "CMPD_03": 34,
+            "CMPD_04": 22,
+            "CMPD_05": 24,
+            "CMPD_06": 14,
+            "CMPD_07": 18,
+        }
+        assays = {
+            "CMPD_01": {"pIC50": 5.0, "logD": -0.5, "cl_int": 8.0},
+            "CMPD_02": {"pIC50": 4.8, "logD": 0.1, "cl_int": 12.0},
+            "CMPD_03": {"pIC50": round((le_cut + 0.04) * heavy["CMPD_03"] / 1.37, 2), "logD": 5.5, "cl_int": 9.0},
+            "CMPD_04": {"pIC50": 4.5, "logD": -0.2, "cl_int": 10.0},
+            "CMPD_05": {"pIC50": 4.9, "logD": 0.0, "cl_int": 10.0},
+            "CMPD_06": {"pIC50": 8.5, "logD": 2.0, "cl_int": 6.0},
+            "CMPD_07": {"pIC50": 8.5, "logD": 2.0, "cl_int": 6.0},
+        }
+        _admet_decoy_assays(random.Random(seed), assays, heavy, roles, (le_cut, lle_cut, cl_cut))
+        a = assays["CMPD_03"]
+        assert 1.37 * a["pIC50"] / heavy["CMPD_03"] >= le_cut
+        assert a["pIC50"] - a["logD"] < lle_cut
 
 
 if __name__ == "__main__":

@@ -202,7 +202,7 @@ def _admet_decoy_assays(
             pic = assays[m]["pIC50"]
             if rng.random() < _POTENT_LLE_FAIL_RATE:
                 top = max(assays[o]["pIC50"] for o, ro in roles.items() if ro != "fail_smiles" and o != m)
-                pic = round(top + rng.uniform(0.2, 1.0), 2)
+                pic = max(pic, round(top + rng.uniform(0.2, 1.0), 2))
             assays[m] = {
                 "pIC50": pic,
                 "logD": round(pic - (lle_cut - rng.uniform(0.35, 0.85)), 2),
@@ -679,7 +679,11 @@ def _sar_split(
 
     splits = []
     for prefix, n in (("TR", n_train_half), ("TE", n_test_half)):
-        inactive = [m for i in misses for m in _take(misses[i], min(_SAR_NEAR_MISSES_PER_CLAUSE, len(misses[i])))]
+        inactive: list[dict[str, Any]] = []
+        for i in misses:
+            avail = sum(1 for m in misses[i] if m["smiles"] not in used)
+            if avail:
+                inactive.extend(_take(misses[i], min(_SAR_NEAR_MISSES_PER_CLAUSE, avail)))
         inactive += _take(neg, n - len(inactive))
         mols = [_rec(f"{prefix}_A{i}", m, True) for i, m in enumerate(_take(pos, n))]
         mols += [_rec(f"{prefix}_I{i}", m, False) for i, m in enumerate(inactive)]
