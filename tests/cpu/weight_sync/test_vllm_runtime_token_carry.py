@@ -5,6 +5,7 @@ anchor keeps the template's. The real Gemma 4 hub template (cached only) carries
 sampled ids its own render would rewrite."""
 
 import json
+import sys
 
 import pytest
 
@@ -15,7 +16,6 @@ from tests.common.repo import load_script_module
 from tests.common.tokenizers import try_cached_tokenizer
 
 carry = load_script_module("docker/vllm/runtime_patches/halo_runtime_token_carry.py")
-site = load_script_module("docker/vllm/runtime_patches/sitecustomize.py")
 
 STOP = "|"
 STOPS = frozenset({ord(STOP)})
@@ -32,7 +32,12 @@ def splice(model: str, opening: str, closed: str, full: str, full_ids: list[int]
 
 def test_the_client_and_server_spell_the_field_and_patch_alike():
     assert carry.PREFIX_FIELD == PREFIX_FIELD
-    targets = {target for target, names in site._RUNTIME_PATCHES.items() if TOKEN_CARRY_PATCH in names}
+    saved_meta = list(sys.meta_path)
+    try:
+        site = load_script_module("docker/vllm/runtime_patches/sitecustomize.py")
+        targets = {target for target, names in site._RUNTIME_PATCHES.items() if TOKEN_CARRY_PATCH in names}
+    finally:
+        sys.meta_path[:] = saved_meta
     assert targets == {
         "vllm.entrypoints.openai.chat_completion.protocol",
         "vllm.renderers.online_renderer",
@@ -62,9 +67,19 @@ def test_a_turn_cut_before_its_stop_takes_the_template_close():
         ("OPxy|", "OPab|", "OPac|T>", None, "not prefix-stable"),
         ("OPxy|", "OPab|", "OPab|", None, "not prefix-stable"),
         ("OPxy|", "OPab", "OPabT>", None, "no stop token"),
+        ("OPxy|", "OP|ab", "OP|abT>", None, "does not close"),
         ("OPxy|", "OPab|", "OPab|T>", enc("OPab|") + [9, 9], "does not tokenize alone"),
     ],
-    ids=["empty", "other-conversation", "only-the-opening", "renders-disagree", "nothing-appended", "no-stop", "tail"],
+    ids=[
+        "empty",
+        "other-conversation",
+        "only-the-opening",
+        "renders-disagree",
+        "nothing-appended",
+        "no-stop",
+        "earlier-stop",
+        "tail",
+    ],
 )
 def test_an_unanchored_splice_keeps_the_template_render(model, closed, full, full_ids, reason):
     spliced, outcome = splice(model, "OP", closed, full, full_ids)

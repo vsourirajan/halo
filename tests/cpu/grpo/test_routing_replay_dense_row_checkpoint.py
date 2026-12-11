@@ -42,7 +42,7 @@ def _expert_grad(checkpointed: bool) -> torch.Tensor:
     harness = _RoutedRowsHarness(checkpointed)
     spans, _ = dense_row_spans(attention_mask)
     harness._routing_injector.arm(masks, spans)
-    hidden, widths = harness._dense_last_hidden_state(None, input_ids, attention_mask, 3)
+    hidden, _ = harness._dense_last_hidden_state(None, input_ids, attention_mask, 3)
     weights = torch.arange(1.0, hidden.size(0) + 1.0).reshape(-1, 1)
     (hidden * weights).sum().backward()
     harness._routing_injector.disarm()

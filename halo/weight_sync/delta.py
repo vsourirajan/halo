@@ -48,15 +48,13 @@ def _local_shards(model: torch.nn.Module) -> list[torch.Tensor]:
 
 def _agree_delta(state: _PushedShards, sender: WeightSyncPool | None) -> bool:
     """COLLECTIVE over the world. The first push, every ``HALO_WEIGHT_SYNC_DELTA_FULL_EVERY``-th and the first after the
-    pool replaced a client go full, as the servers then hold no base the trainer kept."""
+    pool replaced a client or re-formed its group go full, as the servers then hold no base the trainer kept."""
     every = weight_sync_delta_full_every()
     full = (
         state.bits is None
         or (every > 0 and state.pushes % every == 0)
         or (sender is not None and sender.reconnects != state.reconnects)
     )
-    if sender is not None:
-        state.reconnects = sender.reconnects
     return not rank_max([int(full)])[0]
 
 
@@ -77,6 +75,7 @@ def delta_push(model: torch.nn.Module, sender) -> Iterator[bool]:
         ValueError,
     )
     state = _pushed.setdefault(model, _PushedShards())
+    seen_reconnects = sender.reconnects if sender is not None else state.reconnects
     delta = _agree_delta(state, sender)
     shards = _local_shards(model)
     if delta:
@@ -93,6 +92,8 @@ def delta_push(model: torch.nn.Module, sender) -> Iterator[bool]:
     else:
         for shard, base in zip(shards, state.bits, strict=True):
             base.copy_(shard)
+    if sender is not None:
+        state.reconnects = sender.reconnects if not delta else seen_reconnects
     state.pushes += 1
 
 

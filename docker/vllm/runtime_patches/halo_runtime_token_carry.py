@@ -80,9 +80,12 @@ def splice_prompt(
         return None, "prefix ids do not open like this conversation's render"
     if len(full_text) <= len(closed_text) or not full_text.startswith(closed_text):
         return None, "template render not prefix-stable at the last assistant turn"
-    cut = max(closed_text.rfind(text) for text in stop_texts) if stop_texts else -1
-    if cut < 0:
+    matches = [(pos, len(text)) for text in stop_texts if (pos := closed_text.rfind(text)) >= 0]
+    if not matches:
         return None, "no stop token in the template prefix"
+    cut, stop_len = max(matches, key=lambda match: (match[0] + match[1], -match[0]))
+    if closed_text[cut + stop_len :].strip():
+        return None, "stop token does not close the template prefix"
     tail = encode(full_text[cut:])
     if not tail or len(tail) > len(full_ids) or list(full_ids[len(full_ids) - len(tail) :]) != tail:
         return None, "template tail does not tokenize alone"

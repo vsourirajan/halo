@@ -8,6 +8,7 @@ import torch
 
 from halo.weight_sync.clients.vllm import DELTA_SYNC_PATCH
 from halo.weight_sync.delta import DELTA_SEPARATOR, build_delta_entry, delta_push
+from halo.weight_sync.group import WeightSyncGroup
 from halo.weight_sync.pool import WeightSyncPool
 from tests.common.repo import REPO_ROOT, load_script_module
 
@@ -123,6 +124,39 @@ def test_full_pushes_come_first_on_schedule_and_after_a_reconnect(monkeypatch):
 
     with pytest.raises(ValueError, match="server pool"), delta_push(model, object()):
         pass
+
+
+def test_single_group_reforms_and_failed_full_push_keep_full_sync_pending(monkeypatch):
+    monkeypatch.setenv("HALO_WEIGHT_SYNC_DELTA", "1")
+    monkeypatch.setenv("HALO_WEIGHT_SYNC_DELTA_FULL_EVERY", "0")
+    model = torch.nn.Linear(2, 2, bias=False).to(torch.bfloat16)
+    group = WeightSyncGroup.__new__(WeightSyncGroup)
+    group.reforms = 0
+    pool = WeightSyncPool.__new__(WeightSyncPool)
+    pool._topology = "single_group"
+    pool._reconnects = 0
+    pool._restarted_urls = set()
+    pool._clients = [group]
+
+    with delta_push(model, pool) as delta:
+        assert not delta
+    with delta_push(model, pool) as delta:
+        assert delta
+
+    # Marking a server restarted under single_group forces a full push; if that push raises, the next push stays full.
+    pool.mark_servers_restarted(["http://server0:8000"])
+    with pytest.raises(RuntimeError, match="boom"), delta_push(model, pool) as delta:
+        assert not delta
+        raise RuntimeError("boom")
+    with delta_push(model, pool) as delta:
+        assert not delta
+
+    # A silent group re-form also advances pool.reconnects and forces the next push full.
+    group.reforms += 1
+    with delta_push(model, pool) as delta:
+        assert not delta
+    with delta_push(model, pool) as delta:
+        assert delta
 
 
 def test_a_loader_that_assigns_into_a_parameter_is_refused():

@@ -74,6 +74,7 @@ class WeightSyncGroup(UpdateStream):
         self._engine_worlds: list[int] = []
         self._pipeline_stages: list[int] = []
         self._world_size = 0
+        self.reforms = 0
 
     @property
     def world_size(self) -> int:
@@ -318,6 +319,7 @@ class WeightSyncGroup(UpdateStream):
         self._resolve_layout(require=False, read=lost)
         self._form(lost)
         self._require_all(self._run_on_members(lambda member: member.open_update_session()), "reopen its session")
+        self.reforms += 1
         return lost
 
     def _broadcast_chunk(self, chunk: list[tuple[str, torch.Tensor]], final: bool) -> Callable[[], None] | None:
