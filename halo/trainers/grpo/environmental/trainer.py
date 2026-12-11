@@ -354,7 +354,7 @@ class DistributedAsyncEnvironmentalGRPOTrainer(
         rng = random.Random(f"{self.args.seed}:{step}:{self.accelerator.process_index}:{self._group_context_rounds}")
         self._group_context_rounds += 1
         for start in range(0, len(contexts), group):
-            drawn = self._rollout_env.resolve_group_context(step, rng)
+            drawn = self._rollout_env.resolve_group_context(step, rng, contexts[start])
             for i in range(start, start + group):
                 ctx = contexts[i] or {}
                 for key, value in drawn.items():

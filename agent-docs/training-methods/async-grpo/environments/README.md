@@ -23,11 +23,13 @@ An episode ends when the environment reports it done, or at `max_turns`.
 | `exam_qa` | `ExamQAEnvironment` | none; `web_search` under `open_book` | 8 |
 | `litmus` | `LitmusEnvironment` | none; graded by the row's Litmus answer contract (`context_fields`) | 1 |
 | `drug_discovery` | `DrugDiscoveryEnvironment` | `inspect_molecule`, `query_assay`, `query_knowledge_base`, `eval_predicate`, `calculate` (all in-process, zero sandbox) | 12 |
+| `chemistry_qa` | `ChemistryQAEnvironment` | `python` (one RDKit script per call on the configured sandbox); graded by the row's Litmus answer contract | 12 |
 | `swe` | `SweEnvironment` | `run_code`, `run_bash_command`, workspace file ops | 20 |
 | `code_contests` | `CodeContestsEnvironment` | scratchpad test tool, `submit_solution` (+ [`notes`](tasks/code-contests/tools.md#notes) under `notes`) | 15 |
 | `codeforces` | `CodeContestsEnvironment` | same, graded by token comparison | 15 |
 | `mcp` | `NativeMCPClientEnvironment` | whatever the server advertises | 10 |
 | `organization` | `OrganizationEnvironment` | the [organization tools](organizations.md#tools) beside its `task_environment`'s | 400 |
+| `mixture` | `MixtureEnvironment` | each row's routed environment's own, per request ([Mixtures](#mixtures)) | 10 |
 
 The last column is the class's own turn budget, which `max_turns: null` keeps.
 
@@ -44,6 +46,27 @@ Actors run environments on CPU and inherit the `ray start` daemon's environment,
 | `react_search`, `qa_search`, `native_combined`, open-book `exam_qa` | Outbound network. `SERPER_API_KEY` / `BRAVE_API_KEY` / `TAVILY_API_KEY` / `KEENABLE_API_KEY` picks a keyed search backend, else keyless DuckDuckGo. `search_backend` names one instead ([QA Benchmarks](tasks/qa-benchmarks.md#configuration)) |
 | `mcp` | The preset's launcher on `PATH` (`npx`; `uvx` for `fetch`) and its credential. An SSE server needs only network to `server_url` |
 | `organization` | What its `task_environment` needs |
+| `mixture` | What each routed environment needs |
+
+## Mixtures
+
+`mixture` plays each row in the environment its `route_field` column (default `environment`) names, under that
+environment's tools, turn cap and grader, so a closed-book row is never offered another row's tools. `environments`
+maps each route to `{environment_type, environment_kwargs}`; the mixture's own `environment_kwargs` are every route's
+defaults, which its `environment_kwargs` override. Add the route column to `context_fields`. Every turn trains on the
+engine's own prompt ids, and the rollout metrics are sliced by route (`environment/<route>/*`).
+
+```yaml
+environment_type: mixture
+context_fields: [environment, answer_type, answer_format, output_regex, match, use_box_format, property_type,
+                 grading_mode, min_f1, distance_tol, workbench]
+environment_kwargs:
+  carry_reasoning: true
+  environments:
+    litmus: {environment_type: litmus, environment_kwargs: {max_turns: 1}}
+    drug_discovery: {environment_type: drug_discovery, environment_kwargs: {max_turns: 16}}
+    anchor: {environment_type: drug_discovery, environment_kwargs: {workbench_tools: false, max_turns: 1}}
+```
 
 ## Configuration
 

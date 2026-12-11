@@ -1728,7 +1728,11 @@ def test_all_registered_envs_resolvable():
     default turns. An organization names the environment serving its task."""
     registered = [name for name in get_registered_environments() if name != "mcp"]  # MCP needs a server
     assert len(registered) >= 5, f"the registry went (nearly) empty — the loop below tests nothing: {registered}"
-    required = {"organization": {"task_environment": "exam_qa"}}
+    required = {
+        "organization": {"task_environment": "exam_qa"},
+        "mixture": {"environments": {"exam": {"environment_type": "exam_qa"}}},
+        "chemistry_qa": {"rdkit_probe": False},
+    }
     for env_name in registered:
         config = EnvironmentConfig(
             environment_type=env_name, max_turns=3, environment_kwargs=required.get(env_name, {})

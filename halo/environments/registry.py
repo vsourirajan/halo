@@ -10,10 +10,12 @@ from typing import Any
 from ray import cloudpickle
 
 from halo.environments.environment_base import EnvironmentBase
+from halo.environments.mixture import MixtureEnvironment
 from halo.environments.organizations.environment import OrganizationEnvironment
 from halo.environments.protocols.mcp import build_mcp_environment
 from halo.environments.protocols.native_tool_use import NativeToolUseEnvironment
 from halo.environments.protocols.react import build_react_math_environment, build_react_search_environment
+from halo.environments.tasks.chemistry import ChemistryQAEnvironment
 from halo.environments.tasks.coding.code_contests import CodeContestsEnvironment
 from halo.environments.tasks.coding.swe import SweEnvironment
 from halo.environments.tasks.drug_discovery import DrugDiscoveryEnvironment
@@ -122,6 +124,22 @@ def _build_organization(
     return OrganizationEnvironment(build_environment(task_environment, task_kwargs), **kwargs)
 
 
+def _build_mixture(
+    environments: dict[str, dict[str, Any]], route_field: str = "environment", **kwargs
+) -> MixtureEnvironment:
+    """``environments`` maps each route to ``{environment_type, environment_kwargs}``; the mixture's own kwargs are
+    every routed environment's defaults, its ``environment_kwargs`` overriding them."""
+    built = {}
+    for name, spec in environments.items():
+        unknown = set(spec) - {"environment_type", "environment_kwargs"}
+        if unknown or "environment_type" not in spec:
+            raise ValueError(
+                f"mixture environment {name!r} takes environment_type and environment_kwargs, got {sorted(spec)}"
+            )
+        built[name] = build_environment(spec["environment_type"], {**kwargs, **(spec.get("environment_kwargs") or {})})
+    return MixtureEnvironment(built, route_field=route_field, **kwargs)
+
+
 def _register_builtins():
     """Every factory forwards the full env_config, so YAML ``environment_kwargs`` reach the environment."""
     register_environment("react_math", lambda c: build_react_math_environment(**c))
@@ -151,7 +169,9 @@ def _register_builtins():
     register_environment("exam_qa", lambda c: ExamQAEnvironment(**c))
     register_environment("litmus", lambda c: LitmusEnvironment(**c))
     register_environment("drug_discovery", lambda c: DrugDiscoveryEnvironment(**c))
+    register_environment("chemistry_qa", lambda c: ChemistryQAEnvironment(**c))
     register_environment("organization", lambda c: _build_organization(**c))
+    register_environment("mixture", lambda c: _build_mixture(**c))
 
 
 _register_builtins()

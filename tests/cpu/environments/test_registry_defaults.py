@@ -12,6 +12,7 @@ import pytest
 from halo.configs.grpo_environmental import EnvironmentConfig
 from halo.environments.environment_base import EnvironmentBase
 from halo.environments.episodes.episode_keys import EPISODE_INVALID_KEY, EPISODE_INVALID_REASON_KEY
+from halo.environments.mixture import MixtureEnvironment
 from halo.environments.organizations.environment import OrganizationEnvironment
 from halo.environments.protocols.react import build_react_math_environment
 from halo.environments.registry import build_environment, get_registered_environments
@@ -32,6 +33,7 @@ _ENV_KWARGS = {
     "exam_qa": {},
     "litmus": {},
     "drug_discovery": {},
+    "chemistry_qa": {"sandbox_backend": "local", "rdkit_probe": False},
     "native_math": {},
     "native_coding": {},
     "native_combined": {},
@@ -40,6 +42,7 @@ _ENV_KWARGS = {
     "qa_search": {},
     "mcp": {},
     "organization": {"task_environment": "exam_qa"},
+    "mixture": {"environments": {"exam": {"environment_type": "exam_qa"}}},
 }
 
 # The turn budget each env class declares; absent means the base 10. Written out, since deriving it from the classes
@@ -51,6 +54,7 @@ _CLASS_DEFAULT_MAX_TURNS = {
     "exam_qa": 8,
     "litmus": 1,
     "drug_discovery": 12,
+    "chemistry_qa": 12,
     "organization": 400,
 }
 
@@ -61,11 +65,13 @@ _REQUIRES_ANSWER = {
     "exam_qa",
     "litmus",
     "drug_discovery",
+    "chemistry_qa",
     "qa_search",
     "react_math",
     "react_search",
     "swe",
     "organization",
+    "mixture",
 }
 
 # The environments that register ``web_search``, with the options that make them register it.
@@ -290,8 +296,9 @@ def test_the_search_table_names_every_environment_that_registers_web_search():
     registering = set()
     for env_type, kwargs in _ENV_KWARGS.items():
         env = build_environment(env_type, {**kwargs, **_SEARCH_ENV_KWARGS.get(env_type, {})})
-        registry = (env.task_environment if isinstance(env, OrganizationEnvironment) else env).registry
-        if "web_search" in registry.names():
+        target = env.task_environment if isinstance(env, OrganizationEnvironment) else env
+        routes = target.environments.values() if isinstance(target, MixtureEnvironment) else (target,)
+        if any("web_search" in route.registry.names() for route in routes):
             registering.add(env_type)
     assert registering == set(_SEARCH_ENV_KWARGS)
 

@@ -113,5 +113,18 @@ def test_only_the_training_rounds_of_an_environment_that_draws_are_stamped():
     assert plain == [{"answer": "42"}] * 4
 
 
+def test_a_mixture_stamps_the_draw_of_the_route_each_group_plays():
+    routes = {
+        "team": {"environment_type": "organization", "environment_kwargs": {"task_environment": "exam_qa"}},
+        "solo": {"environment_type": "exam_qa"},
+    }
+    host = _host(2, env=build_environment("mixture", {"environments": routes}))
+    contexts = [{"environment": route} for route in ("team", "team", "solo", "solo") * 32]
+    host._stamp_group_contexts(contexts)
+    team = [ctx[BUDGET_KEY] for ctx in contexts if ctx["environment"] == "team"]
+    assert team[0::2] == team[1::2] and len(set(team)) > 1
+    assert all(BUDGET_KEY not in ctx for ctx in contexts if ctx["environment"] == "solo")
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

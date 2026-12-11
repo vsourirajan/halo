@@ -249,9 +249,12 @@ class EnvironmentBase(
         """Passed to the rollout engine as ``tools=``; overridden by the tool-use envs."""
         return None
 
-    def resolve_group_context(self, step: int, rng: random.Random) -> dict[str, Any]:
-        """The context columns one training group shares at optimizer step ``step``, drawn from ``rng``; a member's own
-        non-null column wins. Only an environment setting :attr:`DRAWS_GROUP_CONTEXT` is asked."""
+    def resolve_group_context(
+        self, step: int, rng: random.Random, context: Mapping[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """The context columns one training group shares at optimizer step ``step``, drawn from ``rng``; ``context`` is
+        the group's row, and a member's own non-null column wins. Only an environment setting
+        :attr:`DRAWS_GROUP_CONTEXT` is asked."""
         return {}
 
     @final

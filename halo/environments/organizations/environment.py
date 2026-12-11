@@ -278,7 +278,9 @@ class OrganizationEnvironment(EpisodePlayerMixin, EnvironmentBase):
             except Exception:  # cleanup must never mask the episode result
                 logger.debug("%s: task cleanup failed for episode %s", log_prefix, task_ids, exc_info=True)
 
-    def resolve_group_context(self, step: int, rng: random.Random) -> dict[str, Any]:
+    def resolve_group_context(
+        self, step: int, rng: random.Random, context: Mapping[str, Any] | None = None
+    ) -> dict[str, Any]:
         """A budget from ``budget_weights`` for each training group at each step, so a prompt seen again draws anew,
         and the scheduled deadline at ``step`` under ``time_cap_schedule``."""
         budgets, weights = zip(*self.budget_weights, strict=True)

@@ -1006,6 +1006,8 @@
   "exam_qa",
   "litmus",
   "drug_discovery",
-  "organization"
+  "chemistry_qa",
+  "organization",
+  "mixture"
  ]
 }

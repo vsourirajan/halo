@@ -21,9 +21,16 @@ class LitmusEnvironment(NativeToolUseEnvironment):
     DEFAULT_MAX_TURNS = 1
     requires_answer = True
 
-    def __init__(self, float_rel_tol: float = 1e-6, float_abs_tol: float = 1e-6, **kwargs):
+    def __init__(
+        self,
+        float_rel_tol: float = 1e-6,
+        float_abs_tol: float = 1e-6,
+        tool_registry: NativeToolRegistry | None = None,
+        **kwargs,
+    ):
+        """``tool_registry`` is a subclass's hook for tools beside the closed-book contract; none by default."""
         self.float_rel_tol, self.float_abs_tol = float(float_rel_tol), float(float_abs_tol)
-        super().__init__(tool_registry=NativeToolRegistry(), **kwargs)
+        super().__init__(tool_registry=tool_registry or NativeToolRegistry(), **kwargs)
 
     def _reset_single(self, prompt: str | list[dict[str, str]], context: dict[str, Any] | None = None) -> Trajectory:
         """Raises at episode start on a row whose contract the grader cannot resolve."""
