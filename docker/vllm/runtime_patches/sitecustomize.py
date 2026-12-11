@@ -18,17 +18,8 @@ _RUNTIME_PATCHES: dict[str, tuple[str, ...]] = {
     "vllm.model_executor.layers.fused_moe.routed_experts": ("halo_runtime_whole_bank_load",),
     "vllm.model_executor.models.utils": ("halo_runtime_tie_scan_memo",),
     "vllm.model_executor.model_loader.reload.layerwise": ("halo_runtime_layerwise_in_place",),
-    "vllm.entrypoints.openai.chat_completion.protocol": (
-        "halo_runtime_flat_top_logprobs",
-        "halo_runtime_sampler_replay",
-    ),
-    "vllm.entrypoints.openai.chat_completion.serving": (
-        "halo_runtime_flat_top_logprobs",
-        "halo_runtime_sampler_replay",
-    ),
-    "vllm.v1.worker.gpu.model_runner": ("halo_runtime_sampler_replay",),
-    "vllm.v1.worker.gpu_model_runner": ("halo_runtime_sampler_replay",),
-    "vllm.v1.worker.gpu_worker": ("halo_runtime_sampler_replay",),
+    "vllm.entrypoints.openai.chat_completion.protocol": ("halo_runtime_flat_top_logprobs",),
+    "vllm.entrypoints.openai.chat_completion.serving": ("halo_runtime_flat_top_logprobs",),
 }
 
 
@@ -41,10 +32,7 @@ def _run_image_sitecustomize() -> dict[str, str]:
             spec.loader.exec_module(mod)
             raw = getattr(mod, "_PATCHES", None)
             if isinstance(raw, dict):
-                return {
-                    str(k): (v if isinstance(v, str) else ",".join(str(x) for x in v))
-                    for k, v in raw.items()
-                }
+                return {str(k): (v if isinstance(v, str) else ",".join(str(x) for x in v)) for k, v in raw.items()}
             return {}
     return {}
 
@@ -85,10 +73,8 @@ class _PatchAfterImport(importlib.abc.MetaPathFinder):
 
 _IMAGE_PATCHES = _run_image_sitecustomize()
 
-# The stock vLLM image's ``vllm_image_identity_patch.py`` executes:
-#     ",".join(sorted(sys.modules["sitecustomize"]._PATCHES.values()))
-# Keep every value in ``_PATCHES`` a plain ``str`` (never a tuple) so the prebuilt image's identity patch succeeds
-# without raising TypeError and reports both baked-in image patches and runtime overlay patches on ``/server_info``.
+# The prebuilt image's vllm_image_identity_patch.py joins the sorted values of sitecustomize._PATCHES, so every value
+# stays a plain str (never a tuple): its /server_info row then lists both the image's and the runtime overlay's patches.
 _PATCHES: dict[str, str] = {
     **_IMAGE_PATCHES,
     **{

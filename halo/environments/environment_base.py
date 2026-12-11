@@ -58,8 +58,6 @@ def build_action_message(action: str, context: dict[str, Any] | None, max_tool_c
         candidates=ctx.get("candidates"),
         routing_mask=ctx.get("routing_mask"),
         routing_prompt_tokens=ctx.get("routing_prompt_tokens"),
-        sampler_replay_key=ctx.get("sampler_replay_key"),
-        sampler_replay_prompt_tokens=ctx.get("sampler_replay_prompt_tokens"),
         prompt_token_ids=ctx.get("prompt_token_ids"),
         thinking_cap=ctx.get("thinking_cap"),
         reasoning_tokens=ctx.get("reasoning_tokens"),

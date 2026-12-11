@@ -41,7 +41,6 @@ count, model, sequence length, batch size, seed, repeats. Then one line per meas
 - **Beam technical report** (Reflection AI). A linear token cost on final-answer length alongside an effort-scaled reasoning budget; the reasoning-length cost arm follows it for efficient reasoning.
 - **DeepSeek-V3.2 technical report.** Keep Sampling Mask: replay the rollout sampler's top-k/top-p truncation in the trainer, which the sampler-cut replay implements.
 - **MaxRL**, [arXiv:2602.02710](https://arxiv.org/abs/2602.02710). The advantage `(r − mean) / mean`, which weighs hard prompts up; used through Halo's `use_maxrl` in a Litmus arm.
-- **Sampler Replay**, [arXiv:2611.41862](https://arxiv.org/abs/2611.41862) ([chandar-lab/Sampler-Replay](https://github.com/chandar-lab/Sampler-Replay)). Replays the sampler's BF16 layer inputs (`layers`), final norm output (`final`, exact full-vocabulary score centering for an unquantized BF16 LM head), and logits via Straight-Through Estimator, plus Activation Trust Weighting (ATW) and clipped `k3` sampler KL regularization; integrated into Halo's async environmental GRPO trainer and vLLM runtime patches.
 
 What this submission adds on top: `merge_prefix_turn_rows` (fold an agent's prefix-extending turns into one training row) and `checkpoint_dense_rows` (recompute each dense row's backbone forward in the backward), which bound an organization's training memory by its longest row instead of its turn count.
 

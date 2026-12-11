@@ -20,7 +20,6 @@ from halo.runtime.consensus import DeferredRankFailure, rank_max, reject_across_
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.grpo.environmental.rollout_metrics import group_solve_counts
 from halo.trainers.grpo.environmental.rollout_routing import RolloutRouting, RowsReplay
-from halo.trainers.grpo.environmental.sampler_replay import ReplayTurn, RolloutSamplerReplay
 from halo.trainers.grpo.environmental.trajectory_tokenize import TurnRow, single_trajectory_row
 from halo.trainers.grpo.logprob_scoring import dense_row_spans
 from halo.trainers.grpo.objective.advantages import (
@@ -46,7 +45,6 @@ from halo.trainers.grpo.objective.loss_inputs import (
     narrow_loss_masks,
     record_token_mass,
 )
-from halo.trainers.grpo.objective.sampler_replay import SAMPLER_REPLAY_ROWS_KEY
 from halo.trainers.grpo.objective.sampling_mask import SUPPORT_IDS_KEY, support_ids, support_stats
 from halo.trainers.grpo.objective.score_centering import TOPK_IDS_KEY, TOPK_LOGPS_KEY
 from halo.trainers.grpo.rounds.microbatch_plan import MicrobatchPlan
@@ -194,8 +192,6 @@ class StepBatchMixin:
         """The phases run in this order on every rank, and every collective sits behind a config- or mode-derived gate:
         a rank-dependent skip or early-out desyncs the world."""
         rows, turns_per_traj = self._rows_for_step(rollout_results, num_padding, device)
-        if mode == "train":
-            self._record_rows_without_sampler_replay(rows)
         # After tokenizing: an episode the template cannot re-render leaves the baseline the waiver reads.
         rewards = F.pad(self._build_rollout_rewards(rollout_results, reasoning_tokens, device, mode), (0, num_padding))
         # Fences the row-shape failures tokenization recorded (a context overflow, a malformed routing payload).
@@ -271,37 +267,12 @@ class StepBatchMixin:
             # Row-first, so TRL's shuffle and slice and the packed slot view move them with the completion positions.
             result[TOPK_IDS_KEY], result[TOPK_LOGPS_KEY] = step.topk_ids, step.topk_logps
             result[IS_SAMPLING_LOGPS_KEY] = step.sampling_logps
-        elif getattr(self.async_config, "sampler_kl_coef", 0.0) > 0 and step.sampling_logps is not None:
-            result[IS_SAMPLING_LOGPS_KEY] = step.sampling_logps
         if step.support_ids is not None:
             result[SUPPORT_IDS_KEY] = step.support_ids
         if scores.captured_routing is not None:
             rollout_routing = self._rollout_routing = scores.captured_routing
         if rollout_routing is not None:
             result[ROUTING_ROWS_KEY] = torch.arange(len(rollout_routing), device=device)
-        if getattr(self, "_sampler_replay_config", None) is not None and mode == "train":
-            self._release_round_sampler_replay()
-            final_attention = torch.cat([step.prompt_mask, completion_mask], dim=1)
-            spans, _ = dense_row_spans(final_attention, step.logits_to_keep)
-            replay_turns = [
-                ReplayTurn(
-                    row.sampler_replay[0],
-                    int(step.prompt_mask[i].sum().item()),
-                    int(completion_mask[i].sum().item()),
-                    row.sampler_replay[1],
-                )
-                if row.sampler_replay is not None and bool(completion_mask[i].any().item())
-                else None
-                for i, row in enumerate(rows)
-            ]
-            self._rollout_sampler_replay = RolloutSamplerReplay(
-                turns=replay_turns,
-                fields=self._sampler_replay_config.fields,
-                max_prompt_len=step.prompt_ids.size(1),
-                max_completion_len=step.completion_ids.size(1),
-                span_lens=[hi - lo for lo, hi in spans],
-            )
-            result[SAMPLER_REPLAY_ROWS_KEY] = torch.arange(len(replay_turns), device=device)
         return result if plan is None else self._lay_out_packed_round(result, plan)
 
     def _rows_for_step(
@@ -333,20 +304,6 @@ class StepBatchMixin:
                 f"{k} candidate log-probs per token are captured but {lacking} of {len(rows)} training rows carry none "
                 f"aligned with their sampled tokens: a turn whose reply returned none, or a trajectory re-tokenized "
                 f"from its render because its rollout returned no token ids."
-            )
-
-    def _record_rows_without_sampler_replay(self, rows: list[TurnRow]) -> None:
-        """Under Sampler Replay, every trainable row needs its recorded replay key from vLLM; a row missing one
-        cannot be replayed silently and is recorded on the fence."""
-        fields = getattr(self.async_config, "sampler_replay", ())
-        if not fields:
-            return
-        lacking = sum(bool(row.loss_mask.any()) and row.sampler_replay is None for row in rows)
-        if lacking:
-            self._batch_errors.record(
-                f"sampler_replay={list(fields)} is active, but {lacking} of {len(rows)} "
-                f"training rows carry no sampler_replay_key from vLLM: ensure the vLLM runtime patch is mounted with "
-                f"HALO_VLLM_SAMPLER_REPLAY={','.join(fields)}."
             )
 
     def _record_support(self, step: StepRows) -> None:
@@ -401,7 +358,7 @@ class StepBatchMixin:
         completion_mask = real & tool_mask.any(dim=1, keepdim=True)
         k = self.async_config.candidate_logprobs_width() or None
         sampling_logps = has_sampling = None
-        if self._is_correction or k is not None or getattr(self.async_config, "sampler_kl_coef", 0.0) > 0:
+        if self._is_correction or k is not None:
             # A turn missing sampling log-probs keeps ratio ≡ 1 for that row alone: has_sampling masks its zeros.
             sampling_logps = pad(
                 [

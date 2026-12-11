@@ -23,13 +23,12 @@ from halo.configs.grpo import (
     PhaseTimerArguments,
     PromptDatasetArguments,
     RolloutWeightPrecisionArguments,
-    SamplerReplayArguments,
     ScoreCenteringArguments,
 )
 from halo.configs.rollout_arguments import RolloutBudgetArguments, RolloutSamplingArguments
 from halo.configs.script_arguments import DEFAULT_ANSWER_FIELD, CommonScriptArguments
 from halo.data.task_replay import TaskReplaySettings
-from halo.env import DEFAULT_NCCL_TIMEOUT_MINUTES, WATCHDOG_WARN_FRACTION, nccl_timeout, sampler_replay_dir
+from halo.env import DEFAULT_NCCL_TIMEOUT_MINUTES, WATCHDOG_WARN_FRACTION, nccl_timeout
 from halo.environments.rollout_config import (
     ENABLE_THINKING,
     SGLANG_BACKEND,
@@ -229,7 +228,6 @@ class AsyncRolloutConfig(
     PhaseTimerArguments,
     RolloutWeightPrecisionArguments,
     ScoreCenteringArguments,
-    SamplerReplayArguments,
 ):
     """The async GRPO trainer's rollout side: Ray workers, rollout-server connections, weight sync, prefetch and
     timeouts, over the sampling, budget, IS-correction and reasoning-cost bundles."""
@@ -816,7 +814,6 @@ class AsyncRolloutConfig(
         reasoning_end_token_id: int | None = None,
         *,
         in_process_group: bool = True,
-        replay_run_dir: str | None = None,
     ) -> RolloutConfig:
         """The caller owning the tokenizer resolves ``stop_token_ids`` and ``reasoning_end_token_id``; an eval joining
         no process group passes ``in_process_group=False``, skipping the NCCL-watchdog bound."""
@@ -824,14 +821,11 @@ class AsyncRolloutConfig(
             self._validate_timeouts_against_nccl_watchdog()
         mirrored = {target: getattr(self, source) for target, source in self.rollout_field_sources().items()}
         mirrored["chat_template_kwargs"] = dict(self.rollout_chat_template_kwargs)
-        replay_cfg = self.build_sampler_replay_config()
         return RolloutConfig(
             **mirrored,
             capture_token_ids=self.train_on_sampled_tokens,
             capture_candidate_logprobs=self.candidate_logprobs_width(),
             capture_routed_experts=self.routing_replay == "rollout",
-            capture_sampler_replay=replay_cfg.fields if replay_cfg is not None else (),
-            sampler_replay_dir=(replay_run_dir or sampler_replay_dir()) if replay_cfg is not None else None,
             stop_token_ids=stop_token_ids,
             reasoning_end_token_id=reasoning_end_token_id,
         )

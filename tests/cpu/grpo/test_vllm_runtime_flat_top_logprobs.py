@@ -169,7 +169,6 @@ def test_runtime_sitecustomize_preserves_stock_vllm_image_identity_patch():
 
         assert all(isinstance(v, str) for v in rt_mod._PATCHES.values())
         assert "halo_runtime_flat_top_logprobs" in rt_mod._PATCHES[_PROTOCOL_MOD]
-        assert "halo_runtime_sampler_replay" in rt_mod._PATCHES[_PROTOCOL_MOD]
 
         vllm_mod = types.ModuleType("vllm")
         vllm_mod.__version__ = "0.32.0"
@@ -190,7 +189,6 @@ def test_runtime_sitecustomize_preserves_stock_vllm_image_identity_patch():
         identity = envs_mod.environment_variables["VLLM_HALO_PATCHES"]()
         assert identity.startswith("0.32.0|")
         assert "halo_runtime_flat_top_logprobs" in identity
-        assert "halo_runtime_sampler_replay" in identity
     finally:
         sys.meta_path[:] = saved_meta
         for k, prev in saved_mods.items():

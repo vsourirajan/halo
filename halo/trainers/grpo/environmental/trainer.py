@@ -33,7 +33,6 @@ from halo.trainers.grpo.environmental.environmental_rules import (
     reject_unmergeable_turn_rows,
     reject_unread_grpo_knobs,
     reject_unresolved_forced_closes,
-    reject_unsupported_sampler_replay,
     reject_unsupported_sampling_mask_replay,
     reject_unsupported_score_centering,
     reject_unverified_carried_reasoning,
@@ -43,7 +42,6 @@ from halo.trainers.grpo.environmental.environmental_rules import (
 from halo.trainers.grpo.environmental.loss.centered_scoring import ScoreCenteringMixin
 from halo.trainers.grpo.environmental.loss.importance_sampling import ImportanceSamplingMixin
 from halo.trainers.grpo.environmental.loss.loss_forward_weights import LossForwardImportanceMixin
-from halo.trainers.grpo.environmental.loss.sampler_replay_loss import SamplerReplayMixin
 from halo.trainers.grpo.environmental.loss.sampling_mask_replay import SamplingMaskReplayMixin
 from halo.trainers.grpo.environmental.packed_rounds import PackedMicrobatchMixin
 from halo.trainers.grpo.environmental.reasoning import ReasoningBudgetMixin, reasoning_token_counts
@@ -104,7 +102,6 @@ class DistributedAsyncEnvironmentalGRPOTrainer(
     LossForwardImportanceMixin,
     SamplingMaskReplayMixin,
     ScoreCenteringMixin,
-    SamplerReplayMixin,
     PhaseTimedMixin,
     ProtectedTokenEntropyMixin,
     ChunkedGRPOLogprobsMixin,
@@ -192,7 +189,6 @@ class DistributedAsyncEnvironmentalGRPOTrainer(
         self._configure_packed_microbatches()
         self._configure_score_centering()
         self._configure_sampling_mask_replay()
-        self._configure_sampler_replay()
         self._configure_loss_forward_weights()
 
     @classmethod
@@ -232,7 +228,6 @@ class DistributedAsyncEnvironmentalGRPOTrainer(
         reject_inert_std_floor(self.args.scale_rewards, cfg.scale_rewards_std_floor)
         reject_unsupported_score_centering(cfg)
         reject_unsupported_sampling_mask_replay(cfg)
-        reject_unsupported_sampler_replay(cfg)
         # Ahead of the balance gate, which refuses both beside it: here each is refused on its own.
         reject_off_policy_mask_threshold(self.args)
         reject_vespo_loss(self.args)

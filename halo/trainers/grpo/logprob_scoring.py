@@ -1,7 +1,6 @@
 """GRPO's trainer-side log-prob scoring: the chunked hidden-state sweep, the full-logits memory guard, the KL reference
 policy and the protected-token entropy mask."""
 
-import contextlib
 import inspect
 import logging
 import weakref
@@ -504,10 +503,6 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
         )
         return host_row_spans(armed)
 
-    def _sampler_replay_row(self, _row_index: int):
-        """Scoped per-row hook selector for dense per-row forwards; overridden by ``SamplerReplayMixin``."""
-        return contextlib.nullcontext()
-
     def _dense_last_hidden_state(self, unwrapped_model, input_ids, attention_mask, logits_to_keep, spans=None):
         """Each row's width is at least 1 so it stays autograd-connected (a pruned row drops its FSDP/EP backward
         collectives). Trimming with ``attention_mask=None`` keeps FA4 on its dense kernel and restores positions
@@ -520,14 +515,13 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
         # outlives the row; the grad-carrying stand-in connects the output to the parameters' backward.
         carrier = torch.ones((), device=input_ids.device, requires_grad=True) if checkpointed else None
 
-        def row_hidden(ids: torch.Tensor, width: int, row_index: int, _carrier: torch.Tensor | None = None) -> torch.Tensor:
-            with self._sampler_replay_row(row_index):
-                return self._backbone_hidden_state(unwrapped_model, ids, None, width)[0, -width:]
+        def row_hidden(ids: torch.Tensor, width: int, _carrier: torch.Tensor | None = None) -> torch.Tensor:
+            return self._backbone_hidden_state(unwrapped_model, ids, None, width)[0, -width:]
 
         rows = [
-            checkpoint(row_hidden, input_ids[i : i + 1, lo:hi], width, i, carrier, use_reentrant=True)
+            checkpoint(row_hidden, input_ids[i : i + 1, lo:hi], width, carrier, use_reentrant=True)
             if checkpointed
-            else row_hidden(input_ids[i : i + 1, lo:hi], width, i)
+            else row_hidden(input_ids[i : i + 1, lo:hi], width)
             for i, ((lo, hi), width) in enumerate(zip(spans, widths, strict=True))
         ]
         return torch.cat(rows), widths
