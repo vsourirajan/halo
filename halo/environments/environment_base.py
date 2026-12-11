@@ -8,7 +8,7 @@ import random
 import re
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
-from typing import Any, final
+from typing import Any, final, get_args
 
 from halo.config_validation import present, require_bool, require_int
 from halo.environments.episodes.episode_keys import (
@@ -21,7 +21,14 @@ from halo.environments.episodes.episode_keys import (
 )
 from halo.environments.episodes.episode_scoring import REWARD_PENDING_KEY, EpisodeGrade, EpisodeScoringMixin
 from halo.environments.episodes.length_penalty import LinearLengthPenaltyMixin
-from halo.environments.episodes.messages import EnvStep, Message, StepOutcome, Trajectory, engine_view
+from halo.environments.episodes.messages import (
+    EnvStep,
+    Message,
+    ReasoningCarryScope,
+    StepOutcome,
+    Trajectory,
+    engine_view,
+)
 from halo.environments.episodes.reasoning_effort import REASONING_BUDGET_KEY, REASONING_PRICE_KEY, EffortProfilesMixin
 from halo.environments.episodes.turn_recovery import (
     EMPTY_TURNS_KEY,
@@ -105,6 +112,7 @@ class EnvironmentBase(
         reasoning_effort: str | None = None,
         reasoning_effort_profiles: dict[str, dict[str, int | float | bool]] | None = None,
         carry_reasoning: bool = False,
+        carry_reasoning_scope: ReasoningCarryScope = "last",
         requires_answer: bool | None = None,
         tool_success_reward: float | None = None,
         tool_error_penalty: float | None = None,
@@ -119,8 +127,9 @@ class EnvironmentBase(
     ):
         """Every knob is a YAML ``environment_kwargs`` key. ``max_length_cutoff_recoveries``: unproductive turns an
         episode may recover from (``None`` = all in budget). ``reasoning_effort``: ``low``/``medium``/``high``,
-        ``"random"`` (one draw per episode) or ``None``. ``carry_reasoning``: send the last assistant turn's reasoning
-        back to the engine. ``reward_terms``: ``None`` is the env's own grade at weight 1.
+        ``"random"`` (one draw per episode) or ``None``. ``carry_reasoning``: send assistant reasoning back to the
+        engine, the last turn's under ``carry_reasoning_scope="last"`` or every turn's under ``"all"``.
+        ``reward_terms``: ``None`` is the env's own grade at weight 1.
 
         Any other keyword raises: the registry forwards the whole ``env_config``, so an unbound key is a typo or a knob
         of another ``env_type``.
@@ -135,6 +144,16 @@ class EnvironmentBase(
         self.max_observation_chars = max_observation_chars
         require_bool(type(self).__name__, carry_reasoning=carry_reasoning, **present(requires_answer=requires_answer))
         self.carry_reasoning = carry_reasoning
+        if carry_reasoning_scope not in get_args(ReasoningCarryScope):
+            raise ValueError(
+                f"carry_reasoning_scope={carry_reasoning_scope!r} must be one of {get_args(ReasoningCarryScope)}."
+            )
+        if carry_reasoning_scope != "last" and not carry_reasoning:
+            raise ValueError(
+                f"carry_reasoning_scope={carry_reasoning_scope!r} with carry_reasoning: false carries nothing. Set "
+                "carry_reasoning: true, or drop carry_reasoning_scope."
+            )
+        self.carry_reasoning_scope = carry_reasoning_scope
         if requires_answer is not None:
             self.requires_answer = requires_answer
         self._init_tool_pricing(tool_success_reward, tool_error_penalty, tool_reward_cap)
@@ -245,7 +264,7 @@ class EnvironmentBase(
 
     def observation_view(self, messages: Sequence[Message]) -> list[Message]:
         """What the engine reads for the turn after ``messages``; the trainer's per-turn re-render reads the same."""
-        return engine_view(messages, self.carry_reasoning)
+        return engine_view(messages, self.carry_reasoning, self.carry_reasoning_scope)
 
     def rollout_metrics(self, trajectory: Trajectory) -> dict[str, float]:
         """Per-episode metrics the trainer means, by full path: ``outcome/*`` (added by task envs), ``episode/*``,

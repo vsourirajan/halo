@@ -643,11 +643,13 @@ class AsyncRolloutConfig(
             )
         # The normalized form below passes, so validating a normalized config again holds.
         if ENABLE_THINKING in self.rollout_chat_template_kwargs and (
-            self.rollout_thinking or self.rollout_chat_template_kwargs[ENABLE_THINKING] is not False
+            self.rollout_chat_template_kwargs[ENABLE_THINKING] is not self.rollout_thinking
         ):
             raise ValueError(
-                "rollout_chat_template_kwargs must not carry 'enable_thinking': set rollout_thinking, which writes the "
-                "switch for the engine and the trainer's renders alike."
+                f"rollout_chat_template_kwargs carries enable_thinking: "
+                f"{self.rollout_chat_template_kwargs[ENABLE_THINKING]!r} against rollout_thinking: "
+                f"{self.rollout_thinking}: set rollout_thinking, which writes the switch for the engine and the "
+                "trainer's renders alike, and pass enable_thinking: true only to a template that defaults it off."
             )
         if not self.rollout_thinking:
             self._reject_reasoning_knobs_without_thinking(owner)

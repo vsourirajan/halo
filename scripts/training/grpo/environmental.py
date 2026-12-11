@@ -86,6 +86,7 @@ from halo.environments.rollout_config import (
     VLLM_BACKEND,
     verify_template_carries_reasoning,
     verify_template_closes_thinking,
+    verify_template_opens_thinking,
     verify_template_reads_preserve_thinking,
     verify_template_states_effort,
 )
@@ -185,15 +186,17 @@ def verify_rollout_template(
     async_config: AsyncRolloutConfig, environment, tokenizer, row_levels: Sequence[str] = ()
 ) -> None:
     """Raise, on every rank alike given the same ``row_levels`` (:func:`gather_dataset_reasoning_efforts`), on each
-    setting the run's chat template cannot render: thinking off on a template blind to the switch, levels an episode
-    can run at (the environment's and the rows' own) that it renders alike or refuses, carried reasoning it drops, and a
-    ``preserve_thinking`` it ignores."""
+    setting the run's chat template cannot render: thinking off on a template blind to the switch, thinking on under a
+    template that reads the unset switch as off, levels an episode can run at (the environment's and the rows' own)
+    that it renders alike or refuses, carried reasoning it drops, and a ``preserve_thinking`` it ignores."""
     template_kwargs = probe_template_kwargs(async_config, environment)
     if not async_config.rollout_thinking:
         verify_template_closes_thinking(tokenizer, template_kwargs)
     verify_template_states_effort(tokenizer, template_kwargs, drawable_levels(environment), row_levels)
+    if async_config.rollout_thinking:
+        verify_template_opens_thinking(tokenizer, template_kwargs)
     if environment.carry_reasoning:
-        verify_template_carries_reasoning(tokenizer, template_kwargs)
+        verify_template_carries_reasoning(tokenizer, template_kwargs, environment.carry_reasoning_scope)
     if PRESERVE_THINKING in template_kwargs:
         verify_template_reads_preserve_thinking(tokenizer, template_kwargs)
 

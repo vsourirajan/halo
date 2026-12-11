@@ -9,7 +9,7 @@ from typing import Any, Literal, get_args
 from jinja2 import TemplateError
 
 from halo.env import DEFAULT_NCCL_TIMEOUT_MINUTES
-from halo.environments.episodes.messages import REASONING_KEYS
+from halo.environments.episodes.messages import REASONING_KEYS, ReasoningCarryScope
 
 logger = logging.getLogger(__name__)
 
@@ -113,23 +113,51 @@ def verify_template_closes_thinking(tokenizer, template_kwargs: Mapping[str, Any
         )
 
 
-def verify_template_carries_reasoning(tokenizer, template_kwargs: Mapping[str, Any]) -> None:
-    """The chat-template check of ``carry_reasoning``. Raises when the template drops the reasoning of the last
-    assistant turn of a tool loop, the one the environment carries into the next turn's prompt: the carry would reach
-    neither the engine nor the trainer's renders."""
-    reasoning = "Carried probe reasoning."
-    call = {"id": "probe", "type": "function", "function": {"name": "probe", "arguments": {}}}
-    messages = [
-        {"role": "user", "content": "Probe."},
-        {"role": "assistant", "content": "", "tool_calls": [call], **dict.fromkeys(REASONING_KEYS, reasoning)},
-        {"role": "tool", "content": "Probe.", "tool_call_id": "probe"},
-    ]
-    rendered = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True, **template_kwargs)
-    if reasoning not in rendered:
+def verify_template_opens_thinking(tokenizer, template_kwargs: Mapping[str, Any]) -> None:
+    """The chat-template check of ``rollout_thinking: true``. Raises when the run's variables render a generation
+    prompt other than the one ``enable_thinking: true`` renders: the template defaults the switch off (Gemma 4's hub
+    template), so the run would sample with the reasoning block closed."""
+    messages = [{"role": "user", "content": "Probe."}]
+
+    def generation_prompt(kwargs: Mapping[str, Any]) -> str:
+        return tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True, **kwargs)
+
+    if generation_prompt(template_kwargs) != generation_prompt({**template_kwargs, ENABLE_THINKING: True}):
         raise ValueError(
-            "carry_reasoning: true carries the last turn's reasoning into the next prompt, but the chat template drops "
-            "the reasoning of a tool-calling turn, so nothing would be carried. Set chat_template: to one that renders "
-            "it (the family's jinja-templates/<family>/*-reasoning-effort.jinja) and serve the same file, or set "
+            "rollout_thinking: true, but the chat template renders a different generation prompt unless "
+            "enable_thinking: true is passed, so it reads the unset switch as off and the run would sample without "
+            "reasoning. Add enable_thinking: true to rollout_chat_template_kwargs."
+        )
+
+
+def verify_template_carries_reasoning(
+    tokenizer, template_kwargs: Mapping[str, Any], scope: ReasoningCarryScope = "last"
+) -> None:
+    """The chat-template check of ``carry_reasoning``. Raises when the template drops the reasoning of a tool-calling
+    turn the environment carries into the next prompt: the last one, or under ``scope="all"`` each one, including a
+    turn an environment's nudge (a user message) followed. The carry would reach neither the engine nor the trainer's
+    renders."""
+    call = {"id": "probe", "type": "function", "function": {"name": "probe", "arguments": {}}}
+
+    def tool_turn(reasoning: str) -> list[dict[str, Any]]:
+        return [
+            {"role": "assistant", "content": "", "tool_calls": [call], **dict.fromkeys(REASONING_KEYS, reasoning)},
+            {"role": "tool", "content": "Probe.", "tool_call_id": "probe"},
+        ]
+
+    carried = (
+        ["Carried probe reasoning."] if scope == "last" else ["Earlier probe reasoning.", "Later probe reasoning."]
+    )
+    messages = [{"role": "user", "content": "Probe."}, *tool_turn(carried[0])]
+    if scope == "all":
+        messages += [{"role": "user", "content": "Probe nudge."}, *tool_turn(carried[1])]
+    rendered = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True, **template_kwargs)
+    if any(reasoning not in rendered for reasoning in carried):
+        raise ValueError(
+            f"carry_reasoning: true (carry_reasoning_scope: {scope}) carries reasoning into the next prompt, but the "
+            "chat template drops the reasoning of a tool-calling turn, so it would not be carried. Set chat_template: "
+            "to one that renders it (the family's jinja-templates/<family>/*-reasoning-effort.jinja, or a hub template "
+            "with preserve_thinking: true in rollout_chat_template_kwargs) and serve the same file, or set "
             "carry_reasoning: false."
         )
 

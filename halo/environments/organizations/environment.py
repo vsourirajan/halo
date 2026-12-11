@@ -197,6 +197,7 @@ class OrganizationEnvironment(EpisodePlayerMixin, EnvironmentBase):
             max_tool_calls_per_turn=max_tool_calls_per_turn,
             max_observation_chars=self.max_observation_chars,
             carry_reasoning=self.carry_reasoning,
+            carry_reasoning_scope=self.carry_reasoning_scope,
             exit_reviews=exit_reviews,
             preview_chars=channel_preview_chars,
             task_shares_state=task_shares_state,

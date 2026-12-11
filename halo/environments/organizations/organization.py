@@ -12,7 +12,14 @@ from typing import Any, Literal
 
 from halo.environments.environment_base import build_action_message
 from halo.environments.episodes.episode_keys import EPISODE_ERROR_KEY
-from halo.environments.episodes.messages import EnvStep, Message, Trajectory, engine_view, truncate_text
+from halo.environments.episodes.messages import (
+    EnvStep,
+    Message,
+    ReasoningCarryScope,
+    Trajectory,
+    engine_view,
+    truncate_text,
+)
 from halo.environments.episodes.reasoning_effort import EpisodeEffort
 from halo.environments.organizations import mandates, toolbox
 from halo.environments.organizations.board import (
@@ -112,6 +119,7 @@ class OrganizationSettings:
     preview_chars: int
     task_shares_state: bool = True
     compaction: CompactionSettings | None = None
+    carry_reasoning_scope: ReasoningCarryScope = "last"
 
 
 @dataclass(eq=False)
@@ -566,7 +574,8 @@ class Organization:
         return None
 
     def _view(self, agent: OrgAgent) -> list[dict[str, Any]]:
-        return [m.to_dict(include_thinking=True) for m in engine_view(agent.context, self.settings.carry_reasoning)]
+        view = engine_view(agent.context, self.settings.carry_reasoning, self.settings.carry_reasoning_scope)
+        return [m.to_dict(include_thinking=True) for m in view]
 
     async def _generate(
         self, agent: OrgAgent, messages: list[dict[str, Any]], caps: dict[str, int | None], tools: list[dict[str, Any]]

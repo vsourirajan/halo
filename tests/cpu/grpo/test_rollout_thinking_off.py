@@ -47,12 +47,20 @@ def test_thinking_off_reaches_the_request_and_the_trainers_render(backend):
     ), "a thinking run's requests and renders are unchanged"
 
 
-@pytest.mark.parametrize(("rollout_thinking", "written"), [(True, False), (True, True), (False, True)])
-def test_enable_thinking_is_spelled_rollout_thinking(rollout_thinking, written):
-    with pytest.raises(ValueError, match="must not carry 'enable_thinking': set rollout_thinking"):
+@pytest.mark.parametrize(("rollout_thinking", "written"), [(True, False), (False, True)])
+def test_enable_thinking_against_rollout_thinking_is_refused(rollout_thinking, written):
+    with pytest.raises(ValueError, match="enable_thinking: .* against rollout_thinking"):
         AsyncRolloutConfig(
             rollout_thinking=rollout_thinking, rollout_chat_template_kwargs={"enable_thinking": written}
         )
+
+
+def test_enable_thinking_true_reaches_a_template_that_defaults_it_off():
+    """Gemma 4's hub template reads an unset switch as off, so a thinking run spells it out and sends it as written."""
+    kwargs = {"enable_thinking": True, "preserve_thinking": True}
+    run = AsyncRolloutConfig(rollout_chat_template_kwargs=kwargs)
+    assert run.rollout_chat_template_kwargs == kwargs
+    assert generation_control_fields(run.get_rollout_config(), None)["chat_template_kwargs"] == kwargs
 
 
 @pytest.mark.parametrize(

@@ -2,12 +2,15 @@
 
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
-from typing import Any, NamedTuple
+from typing import Any, Literal, NamedTuple
 
 from halo.environments.episodes.candidate_logprobs import CandidateLogprobs
 from halo.environments.episodes.episode_keys import EPISODE_INVALID_KEY
 
 TRUNCATION_MARKER = "\n…[truncated {dropped} chars]"
+
+# Which assistant turns ``carry_reasoning`` sends back: the last one, or every one so each prompt extends the last.
+ReasoningCarryScope = Literal["last", "all"]
 
 # Harmony (gpt-oss) templates read ``thinking``, other reasoning families ``reasoning_content``, and a template
 # ignores a spelling it does not know. transformers fills both from either before it renders; a rollout server
@@ -137,12 +140,17 @@ class Message:
         return cls(role="tool", content=content, tool_call_id=tool_call_id, name=name)
 
 
-def engine_view(messages: Sequence[Message], carry_reasoning: bool) -> list[Message]:
-    """Every message's visible text and, with ``carry_reasoning``, the last assistant turn's reasoning, so a request
-    grows by at most one turn's reasoning. The rollout observation and the trainer's re-render both use this."""
+def engine_view(
+    messages: Sequence[Message], carry_reasoning: bool, carry_scope: ReasoningCarryScope = "last"
+) -> list[Message]:
+    """Every message's visible text and, with ``carry_reasoning``, the reasoning of the last assistant turn or, under
+    ``carry_scope="all"``, of every assistant turn, so no turn's prompt drops reasoning an earlier prompt held. The
+    rollout observation and the trainer's re-render both use this."""
     last = max((i for i, m in enumerate(messages) if m.role == "assistant"), default=None)
     return [
-        m if m.thinking is None or (carry_reasoning and i == last) else replace(m, thinking=None)
+        m
+        if m.thinking is None or (carry_reasoning and (carry_scope == "all" or i == last))
+        else replace(m, thinking=None)
         for i, m in enumerate(messages)
     ]
 
