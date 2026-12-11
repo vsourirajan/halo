@@ -420,7 +420,7 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
             # Dense rows: one sweep over every row's real completion tokens, the window's zero tail masked
             # downstream, so the head pays the rows' lengths, not the padded width, and runs once.
             hidden, widths = self._dense_last_hidden_state(
-                unwrapped_model, ids, mask, logits_to_keep, spans=(spans[rows], completions[rows])
+                unwrapped_model, ids, mask, logits_to_keep, spans=(spans[rows], completions[rows]), first_row=start
             )
             row_targets = torch.cat([row_ids[:width] for row_ids, width in zip(targets, widths, strict=True)])
             inputs = head.head_inputs(hidden)
@@ -503,11 +503,17 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
         )
         return host_row_spans(armed)
 
-    def _dense_last_hidden_state(self, unwrapped_model, input_ids, attention_mask, logits_to_keep, spans=None):
+    def _seek_routing_replay_row(self, _row_index: int, _tokens: int) -> None:
+        """Run at the start of every dense row forward, a row checkpoint's recompute included; overridden by
+        ``RoutingReplayMixin``."""
+
+    def _dense_last_hidden_state(
+        self, unwrapped_model, input_ids, attention_mask, logits_to_keep, spans=None, first_row: int = 0
+    ):
         """Each row's width is at least 1 so it stays autograd-connected (a pruned row drops its FSDP/EP backward
         collectives). Trimming with ``attention_mask=None`` keeps FA4 on its dense kernel and restores positions
         ``[0, len)``, so a row scores as it does alone. ``spans`` are the rows' :meth:`_row_spans_for` when the caller
-        holds them."""
+        holds them; ``first_row`` is this chunk's first row in the scored batch, which routing replay is armed over."""
         spans, n_comps = spans if spans is not None else dense_row_spans(attention_mask, logits_to_keep)
         widths = [max(n_comp, 1) for n_comp in n_comps]
         checkpointed = self._checkpoints_dense_rows and self.model.training and torch.is_grad_enabled()
@@ -515,13 +521,16 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
         # outlives the row; the grad-carrying stand-in connects the output to the parameters' backward.
         carrier = torch.ones((), device=input_ids.device, requires_grad=True) if checkpointed else None
 
-        def row_hidden(ids: torch.Tensor, width: int, _carrier: torch.Tensor | None = None) -> torch.Tensor:
+        def row_hidden(
+            ids: torch.Tensor, width: int, row_index: int, _carrier: torch.Tensor | None = None
+        ) -> torch.Tensor:
+            self._seek_routing_replay_row(first_row + row_index, ids.size(1))
             return self._backbone_hidden_state(unwrapped_model, ids, None, width)[0, -width:]
 
         rows = [
-            checkpoint(row_hidden, input_ids[i : i + 1, lo:hi], width, carrier, use_reentrant=True)
+            checkpoint(row_hidden, input_ids[i : i + 1, lo:hi], width, i, carrier, use_reentrant=True)
             if checkpointed
-            else row_hidden(input_ids[i : i + 1, lo:hi], width)
+            else row_hidden(input_ids[i : i + 1, lo:hi], width, i)
             for i, ((lo, hi), width) in enumerate(zip(spans, widths, strict=True))
         ]
         return torch.cat(rows), widths

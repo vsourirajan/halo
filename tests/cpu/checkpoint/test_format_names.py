@@ -24,6 +24,7 @@ GOLDEN = {
     "OPTIMIZER_META_FILE": "optimizer_meta.pt",
     "ROUTER_BALANCING_BIASES_FILE": "router_balancing_biases.pt",
     "REFERENCE_LOGPS_FILE": "reference_logps.pt",
+    "TASK_REPLAY_FILE": "task_replay.pt",
     "REFERENCE_CACHE_DIR_NAME": "_reference_cache",
     "INCOMPLETE_CHECKPOINTS_DIR_NAME": "_incomplete_checkpoints",
     "PREFETCH_PENDING_PREFIX": "prefetch_pending",
@@ -42,7 +43,7 @@ GOLDEN = {
         "resume_adapter.json",
         "moe_expert_token_counts.json",
     ),
-    "RESUME_SIDECAR_FILES": ("scheduler.pt", "router_balancing_biases.pt", "reference_logps.pt"),
+    "RESUME_SIDECAR_FILES": ("scheduler.pt", "router_balancing_biases.pt", "reference_logps.pt", "task_replay.pt"),
     "RESUME_SIDECAR_PREFIXES": ("rng_state", "prefetch_pending"),
     "WEIGHT_DUMP_DIRS": ("original", "consolidated", "metal"),
 }

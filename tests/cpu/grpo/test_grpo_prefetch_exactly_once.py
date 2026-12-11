@@ -787,6 +787,39 @@ def test_a_run_through_the_real_worker_trains_in_submission_order_one_round_past
 
 
 @pytest.mark.usefixtures("real_worker_waits")
+@pytest.mark.parametrize("depth", [1, 2])
+def test_a_run_through_the_real_worker_trains_in_submission_order_at_most_depth_rounds_in_flight(monkeypatch, depth):
+    """Each round is released just before the step that trains it, once every younger pending round is collecting."""
+    monkeypatch.setenv("HALO_PREFETCH_SUBMIT_FIRST", "0")
+    batches = [f"b{i}" for i in range(6)]
+    host = _Host(depth)
+    manager = _ConcurrentManager(batches)
+    host._loop = asyncio.new_event_loop()
+
+    async def collect(prompts, contexts):
+        if threading.current_thread() is not host._prefetch_thread:
+            host.sync_calls.append(list(prompts))
+            return [_Rollout(f"sync:{p}") for p in prompts]
+        return await manager.collect_rollouts(prompts, contexts)
+
+    host._rollout_manager = types.SimpleNamespace(collect_rollouts=collect)
+    AsyncRolloutMixin._start_prefetch_thread(host)
+    try:
+        for k, prompt in enumerate(batches):
+            if k >= depth:
+                _wait_until(lambda k=k: {f"b{j}" for j in range(k - depth, k)} <= manager.collecting)
+                manager.release[f"b{k - depth}"].set()
+            host.round([prompt])
+        assert _trained_batches(host) == _expected_order(depth, len(batches))
+        assert manager.most_at_once == depth
+    finally:
+        for gate in manager.release.values():
+            gate.set()
+        host._stop_prefetch_thread()
+        host._loop.close()
+
+
+@pytest.mark.usefixtures("real_worker_waits")
 def test_a_warm_step_starts_its_own_round_before_it_waits_on_the_oldest():
     """Submitted after the wait, the engines would hold only the oldest round's slowest episodes while the trainer
     idles; the round is still submitted after the step's sync, so it is drawn from the same weights."""

@@ -66,7 +66,7 @@ explicit import of every family class.
 
 ### Per-family EP restrictions
 
-A family declares ten capabilities, nine on its `MoEFamilySpec` and one on its EP layer, all on by
+A family declares eleven capabilities, ten on its `MoEFamilySpec` and one on its EP layer, all on by
 default; a family turning one off is the whole restriction. Every family absent from the table inherits the defaults and runs the full
 EP surface. The table is pinned against the specs and classes by
 `tests/cpu/parallelism/test_docs_limitation_tables.py`.
@@ -74,7 +74,7 @@ EP surface. The table is pinned against the specs and classes by
 | Family | Restricted capability | Declaration |
 |---|---|---|
 | Bailing MoE / Ling | transient balancing bias — routing runs entirely inside the hub gate, so bias-update balancing requires the native `expert_bias` slot and raises rather than falling back to a trainer-only side-buffer ([MoE balancing modes](../training-methods/callbacks.md#moe-balancing-modes)) | `_supports_transient_balancing_bias` |
-| Gemma 4 MoE | routing replay | `FAMILY.supports_routing_replay` |
+| Gemma 4 MoE | `routing_replay: rollout` on SGLang — its routed-experts capturer exits at start for Gemma 4; serve on vLLM, or set `routing_replay: recompute` | `FAMILY.rollout_routing_replay_refusal` |
 | Gemma 4 MoE | `fp32_non_ep_params` — refused at load ([Precision control](#precision-control)) | `FAMILY.supports_fp32_non_ep_params` |
 | Inkling | RL weight sync — no sync into either pinned engine's Inkling loader validated | `FAMILY.weight_sync_refusal` |
 | Inkling 2 | RL weight sync — no sync into either pinned engine's Inkling 2 loader validated; `rollout_adapter_sync` on vLLM pushes none ([Adapter sync](../infrastructure/rollout-servers.md#adapter-sync)) | `FAMILY.weight_sync_refusal` |

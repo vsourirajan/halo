@@ -76,6 +76,12 @@ def _require_spans_with_order(row_spans: list[tuple[int, int]] | None, row_order
         raise RuntimeError("routing replay got a row order without row spans: only per-row forwards are reordered")
 
 
+def _row_slices(row_spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Each forwarded row's ``(start, length)`` in a mask armed over ``row_spans``, which concatenates the rows."""
+    starts = np.cumsum([0] + [hi - lo for lo, hi in row_spans[:-1]]).tolist()
+    return [(start, hi - lo) for start, (lo, hi) in zip(starts, row_spans, strict=True)]
+
+
 class RoutingReplayInjector:
     """Capture/replay across EP MoE layers, in ``named_modules`` order (the mask's layer axis); ``engine_layers`` and
     ``layer_indices`` place them among the engine's per-decoder-layer rows."""
@@ -106,6 +112,8 @@ class RoutingReplayInjector:
             )
         self._layers = ep_layers
         self._armed = False
+        self._paused = False
+        self._row_slices: list[tuple[int, int]] | None = None
 
     @property
     def num_ep_layers(self) -> int:
@@ -193,9 +201,11 @@ class RoutingReplayInjector:
         saved = [(layer._capture_routing, layer._forced_topk_indices) for layer in self._layers]
         for layer in self._layers:
             layer._capture_routing, layer._forced_topk_indices = False, None
+        self._paused = True
         try:
             yield
         finally:
+            self._paused = False
             for layer, (capturing, forced) in zip(self._layers, saved, strict=True):
                 layer._capture_routing, layer._forced_topk_indices = capturing, forced
 
@@ -219,7 +229,24 @@ class RoutingReplayInjector:
             layer._forced_topk_indices = flat.long()
             layer._forced_cursor = 0
             layer._forced_consumed_total = 0
+        self._row_slices = None if row_spans is None else _row_slices(row_spans)
         self._armed = True
+
+    def seek_row(self, row: int, tokens: int) -> None:
+        """Points every layer's cursor at forwarded row ``row``'s slice of the armed mask. A row checkpoint's backward
+        recompute runs outside any recompute scope and consumes again, after the cursor has wrapped and in reverse row
+        order, so without the seek it would replay another row's selections. A no-op unless armed over row spans and
+        not paused."""
+        if not self._armed or self._paused or self._row_slices is None:
+            return
+        start, length = self._row_slices[row]
+        if length != tokens:
+            raise RuntimeError(
+                f"routing replay: forwarded row {row} has {tokens} tokens, its armed slice {length}; the row forward "
+                f"and the armed row spans must trim rows alike."
+            )
+        for layer in self._layers:
+            layer._forced_cursor = start
 
     def arm_rows(
         self,
@@ -270,6 +297,7 @@ class RoutingReplayInjector:
             layer._forced_cursor = 0
             layer._forced_consumed_total = 0
         self._armed = False
+        self._row_slices = None
         if bad and sys.exc_info()[0] is None:
             raise RuntimeError(
                 f"routing-replay mask mis-consumed at disarm ({'; '.join(bad)}): the microbatch's "
@@ -304,6 +332,7 @@ def build_routing_replay_injector(model: nn.Module) -> RoutingReplayInjector:
 
 class RoutingReplayMixin:
     _rollout_routing: RolloutRouting | None = None
+    _routing_injector: RoutingReplayInjector | None = None
 
     def _build_routing_replay_injector(self, mode: str) -> RoutingReplayInjector | None:
         """``None`` when off; refuses an unknown mode, a model without EP layers or whose family cannot re-derive gate
@@ -333,6 +362,10 @@ class RoutingReplayMixin:
     @property
     def _runs_logprob_recompute(self) -> bool:
         return self.num_iterations > 1 or self._misaligned_accumulation or self._is_correction or self.beta != 0.0
+
+    def _seek_routing_replay_row(self, row_index: int, tokens: int) -> None:
+        if self._routing_injector is not None:
+            self._routing_injector.seek_row(row_index, tokens)
 
     def _assemble_rollout_routing(self, rows: list[TurnRow], step: StepRows, mode: str) -> RolloutRouting | None:
         """``None`` off rollout replay. A batch with no engine routing fails only while its loss mask has a trainable
