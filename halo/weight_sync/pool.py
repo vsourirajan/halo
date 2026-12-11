@@ -65,7 +65,7 @@ class WeightSyncPool:
         # Servers known to have restarted whose client still holds the old peer's communicator.
         self._restarted_urls: set[str] = set()
         # Clients replaced since formation; a delta push needs every server on the weights the trainer last pushed.
-        self.reconnects = 0
+        self._reconnects = 0
         # One chunk at a time goes out behind the gather, in order.
         self._background_sender = ThreadPoolExecutor(max_workers=1, thread_name_prefix="weight-sync-send")
         self._chunk_in_flight: Future | None = None
@@ -134,9 +134,13 @@ class WeightSyncPool:
     def mark_servers_restarted(self, urls: Iterable[str]) -> None:
         """Record servers known to have restarted whose clients are not replaced yet: :meth:`reconnect_servers`
         replaces them, and a close releases them without contacting the old peer. A single group re-forms itself at
-        its next update, so it records nothing."""
-        if self._topology != "single_group":
-            self._restarted_urls.update(urls)
+        its next update, so recording a restart only advances :attr:`reconnects` so the next delta push goes full."""
+        restarted = list(urls)
+        if self._topology == "single_group":
+            if restarted:
+                self._reconnects += 1
+            return
+        self._restarted_urls.update(restarted)
 
     def reconnect_servers(self, urls: Iterable[str] = ()) -> None:
         """Replace the client of each server in ``urls`` and of each one marked restarted with one on a fresh group;
@@ -215,9 +219,19 @@ class WeightSyncPool:
         return self._topology != "single_group" and self.server_configs[index]["url"] in self._restarted_urls
 
     @property
+    def reconnects(self) -> int:
+        """Client replacements and single-group re-forms since formation."""
+        group = self.group
+        return getattr(self, "_reconnects", 0) + (group.reforms if group is not None else 0)
+
+    @reconnects.setter
+    def reconnects(self, value: int) -> None:
+        self._reconnects = value
+
+    @property
     def group(self) -> WeightSyncGroup | None:
         """The one group over every server, ``None`` under ``per_server`` or before formation."""
-        return next((client for client in self._clients if isinstance(client, WeightSyncGroup)), None)
+        return next((client for client in getattr(self, "_clients", ()) if isinstance(client, WeightSyncGroup)), None)
 
     def _build_group_clients(self) -> list[WeightSyncClientBase]:
         return [
@@ -455,4 +469,4 @@ class WeightSyncPool:
         for name, snapshot in buffered:
             client.buffer_param(name, snapshot)
         self._clients[index] = client
-        self.reconnects += 1
+        self._reconnects += 1

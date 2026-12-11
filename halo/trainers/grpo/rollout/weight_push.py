@@ -47,7 +47,7 @@ from halo.runtime.consensus import DeferredRankFailure, barrier_on_exit
 from halo.runtime.dtensor import materialize_dtensor
 from halo.runtime.ranks import is_global_main_process
 from halo.weight_sync.chunking import WEIGHT_SYNC_CHUNK_BYTES
-from halo.weight_sync.delta import build_delta_entry, delta_push
+from halo.weight_sync.delta import DeltaPush, build_delta_entry
 from halo.weight_sync.registry import resolve_weight_sync_client
 
 logger = logging.getLogger(__name__)
@@ -683,20 +683,14 @@ def _send_dense_weights(
         forwarder.flush()
 
 
-def gather_and_send_weights(
+def _gather_and_send(
     model: torch.nn.Module,
     sender: WeightSyncSender | None,
     *,
-    fold_adapters: bool = True,
-    precision: RolloutWeightPrecision = "bf16",
+    fold_adapters: bool,
+    precision: RolloutWeightPrecision,
+    delta_push: DeltaPush,
 ) -> None:
-    """COLLECTIVE. A send can fail on the forwarding rank alone, so each runs under a deferred failure: a rank raising
-    mid-loop would leave every peer blocked in the next gather until the watchdog fires. The caller closes the
-    update. ``fold_adapters=False`` sends the frozen base alone, for an engine that serves the adapters apart.
-    ``precision="fp8_block"`` quantizes the selected weights after the adapters are folded. Under
-    ``HALO_WEIGHT_SYNC_DELTA`` a push after the first gathers the shards' XOR against the last push instead."""
-    # Read the shards the optimizer steps, not the unsharded copies a forward can leave registered.
-    reshard_fsdp2_modules(model)
     guard = DeferredRankFailure("weight-sync push to the rollout engine")
     peft = is_peft_model(model)
     # Live EP layers, not has_ep_group: ep_size==1 is still EP-wrapped.
@@ -704,7 +698,7 @@ def gather_and_send_weights(
     fp8_plan = Fp8RolloutPlan.for_config(base_transformers_model(model).config) if precision == "fp8_block" else None
     # Out of place, not PEFT's merge/unmerge, whose bf16 unmerge misses the frozen base by a rounding step.
     folds = lora_fold_targets(model) if fold_adapters else {}
-    with delta_push(model, sender) as delta:
+    with delta_push.xor_shards() as delta:
         forwarder = (
             guard.run(
                 partial(
@@ -725,6 +719,25 @@ def gather_and_send_weights(
         _send_engine_loaded_buffers(ep_layers, forwarder, getattr(base_transformers_model(model), "config", None))
         _send_dense_weights(model, ep_layers, forwarder, folds)
         guard.reject()
+
+
+def gather_and_send_weights(
+    model: torch.nn.Module,
+    sender: WeightSyncSender | None,
+    *,
+    fold_adapters: bool = True,
+    precision: RolloutWeightPrecision = "bf16",
+) -> None:
+    """COLLECTIVE. A send can fail on the forwarding rank alone, so each runs under a deferred failure: a rank raising
+    mid-loop would leave every peer blocked in the next gather until the watchdog fires. The caller closes the
+    update. ``fold_adapters=False`` sends the frozen base alone, for an engine that serves the adapters apart.
+    ``precision="fp8_block"`` quantizes the selected weights after the adapters are folded. Under
+    ``HALO_WEIGHT_SYNC_DELTA`` a push after the first gathers the shards' XOR against the last push instead."""
+    # Read the shards the optimizer steps, not the unsharded copies a forward can leave registered.
+    reshard_fsdp2_modules(model)
+    delta_push = DeltaPush(model, sender)
+    _gather_and_send(model, sender, fold_adapters=fold_adapters, precision=precision, delta_push=delta_push)
+    delta_push.commit()
 
 
 def _finish_and_close(sender: WeightSyncSender) -> None:
@@ -762,8 +775,11 @@ def sync_weights_to_client(
         flush.run(_reject_missing_client)
     if sender is not None:
         sender.scope_co_load_groups(name for name, _ in model.named_modules())
+    # Read the shards the optimizer steps, not the unsharded copies a forward can leave registered.
+    reshard_fsdp2_modules(model)
+    delta_push = DeltaPush(model, sender)
     try:
-        gather_and_send_weights(model, sender, fold_adapters=fold_adapters, precision=precision)
+        _gather_and_send(model, sender, fold_adapters=fold_adapters, precision=precision, delta_push=delta_push)
     except BaseException:
         # The push opened an update mid-gather, which only the forwarding rank can close.
         if sender is not None:
@@ -773,6 +789,7 @@ def sync_weights_to_client(
     if sender is not None:
         flush.run(partial(_finish_and_close, sender))
     flush.reject()
+    delta_push.commit()
 
 
 def sync_trainer_weights(

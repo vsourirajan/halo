@@ -235,6 +235,19 @@ def test_each_script_hands_the_preflight_the_scale_start(script):
     assert [r.get("llama_4_scale_start") for r in requirements] == ["llama_4_query_scale_start(model.config)"]
 
 
+@pytest.mark.parametrize("script", [_ENV_SCRIPT, _ONLINE_SCRIPT], ids=["environmental", "online"])
+def test_each_script_requires_the_delta_sync_patch_when_delta_is_on(script):
+    """A script that omits DELTA_SYNC_PATCH lets HALO_WEIGHT_SYNC_DELTA reach an unpatched server."""
+    requirements = [
+        {k.arg: ast.unparse(k.value) for k in node.keywords}
+        for node in ast.walk(ast.parse(script.read_text()))
+        if isinstance(node, ast.Call) and ast.unparse(node.func) == "ServerRequirements"
+    ]
+    assert len(requirements) == 1
+    patches = requirements[0].get("patches", "")
+    assert "DELTA_SYNC_PATCH" in patches and "weight_sync_delta()" in patches
+
+
 def test_a_report_that_cannot_be_read_does_not_stop_a_vllm_group_forming(caplog):
     """The route is not one a sync needs, so its failure refuses nothing, as in the preflights."""
     server = FakeVLLMServer()

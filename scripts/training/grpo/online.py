@@ -37,6 +37,7 @@ from halo.entrypoints.script import (
     verify_backend_on_rank0,
     with_distributed_teardown,
 )
+from halo.env import weight_sync_delta
 from halo.environments.episodes.reasoning_effort import resolve_reasoning_effort
 from halo.environments.rollout_config import VLLM_BACKEND
 from halo.model_loading.parallel.frozen_models import (
@@ -60,6 +61,7 @@ from halo.trainers.grpo.rollout.engine_preflight import (
     verify_server_flags,
 )
 from halo.trainers.grpo.rollout.weight_push import reject_unsyncable_config
+from halo.weight_sync.clients.vllm import DELTA_SYNC_PATCH
 
 
 def build_rlvr_row_fn(args: OnlineGRPOScriptArguments, tokenizer):
@@ -237,6 +239,7 @@ def main():
             is_moe=has_routed_experts(model.config),
             weight_precision=args.rollout_weight_precision,
             model_types=config_model_types(model.config),
+            patches=frozenset({DELTA_SYNC_PATCH}) if weight_sync_delta() else frozenset(),
             llama_4_scale_start=llama_4_query_scale_start(model.config),
         ),
         backend=VLLM_BACKEND,

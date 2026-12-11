@@ -11,6 +11,7 @@ from torch.distributed.tensor import DTensor
 
 from halo.env import weight_sync_delta, weight_sync_delta_full_every
 from halo.runtime.consensus import rank_max, reject_across_ranks
+from halo.weight_sync.clients.vllm import VLLMWeightSyncClient
 from halo.weight_sync.pool import WeightSyncPool
 
 # Joins a hub name, its dtype and its shape into a delta entry's name; the vLLM runtime patch splits on it.
@@ -46,54 +47,85 @@ def _local_shards(model: torch.nn.Module) -> list[torch.Tensor]:
     return shards
 
 
-def _agree_delta(state: _PushedShards, sender: WeightSyncPool | None) -> bool:
+def _sender_reconnects(sender) -> int:
+    return sender.reconnects if isinstance(sender, WeightSyncPool) else 0
+
+
+def _agree_delta(state: _PushedShards, sender) -> bool:
     """COLLECTIVE over the world. The first push, every ``HALO_WEIGHT_SYNC_DELTA_FULL_EVERY``-th and the first after the
-    pool replaced a client go full, as the servers then hold no base the trainer kept."""
+    pool replaced a client or re-formed its group go full, as the servers then hold no base the trainer kept."""
     every = weight_sync_delta_full_every()
     full = (
         state.bits is None
         or (every > 0 and state.pushes % every == 0)
-        or (sender is not None and sender.reconnects != state.reconnects)
+        or (sender is not None and _sender_reconnects(sender) != state.reconnects)
     )
-    if sender is not None:
-        state.reconnects = sender.reconnects
     return not rank_max([int(full)])[0]
+
+
+class DeltaPush:
+    """COLLECTIVE at construction: agrees whether this push sends XOR deltas against the last committed push, masks the
+    live shards inside :meth:`xor_shards` (restoring them on exit), and records the live shards as the next base only
+    when :meth:`commit` runs after the engine update closes."""
+
+    def __init__(self, model: torch.nn.Module, sender) -> None:
+        self.active = False
+        self._sender = sender
+        self._state: _PushedShards | None = None
+        self._shards: list[torch.Tensor] = []
+        self._seen_reconnects = 0
+        if not weight_sync_delta():
+            return
+        reject_across_ranks(
+            None
+            if sender is None or isinstance(sender, (WeightSyncPool, VLLMWeightSyncClient))
+            else f"HALO_WEIGHT_SYNC_DELTA pushes through a vLLM client or server pool, not {type(sender).__name__}: "
+            f"unset it for this trainer.",
+            "delta weight sync",
+            ValueError,
+        )
+        self._state = _pushed.setdefault(model, _PushedShards())
+        self._seen_reconnects = _sender_reconnects(sender) if sender is not None else self._state.reconnects
+        self.active = _agree_delta(self._state, sender)
+        self._shards = _local_shards(model)
+
+    @contextmanager
+    def xor_shards(self) -> Iterator[bool]:
+        """XOR the last committed bits into the live shards for a delta gather and restore them on exit."""
+        if self.active:
+            for shard, base in zip(self._shards, self._state.bits, strict=True):
+                _bits(shard).bitwise_xor_(_bits(base))
+        try:
+            yield self.active
+        finally:
+            if self.active:
+                for shard, base in zip(self._shards, self._state.bits, strict=True):
+                    _bits(shard).bitwise_xor_(_bits(base))
+
+    def commit(self) -> None:
+        """Advance the saved base to the restored live shards after the engine closed the update."""
+        if self._state is None:
+            return
+        if self._state.bits is None:
+            self._state.bits = [shard.clone() for shard in self._shards]
+        else:
+            for shard, base in zip(self._shards, self._state.bits, strict=True):
+                base.copy_(shard)
+        if self._sender is not None:
+            self._state.reconnects = _sender_reconnects(self._sender) if not self.active else self._seen_reconnects
+        self._state.pushes += 1
 
 
 @contextmanager
 def delta_push(model: torch.nn.Module, sender) -> Iterator[bool]:
     """COLLECTIVE over the world: yields whether this push sends XOR deltas, during which the live shards hold their XOR
     against the last push's bits. On exit they hold their trained bits again, which a push that raised nothing commits
-    as the next base. Raises on every rank when the forwarding rank's sender is not a :class:`WeightSyncPool`."""
-    if not weight_sync_delta():
-        yield False
-        return
-    reject_across_ranks(
-        None
-        if sender is None or isinstance(sender, WeightSyncPool)
-        else f"HALO_WEIGHT_SYNC_DELTA pushes through the async trainer's server pool, not {type(sender).__name__}: "
-        f"unset it for this trainer.",
-        "delta weight sync",
-        ValueError,
-    )
-    state = _pushed.setdefault(model, _PushedShards())
-    delta = _agree_delta(state, sender)
-    shards = _local_shards(model)
-    if delta:
-        for shard, base in zip(shards, state.bits, strict=True):
-            _bits(shard).bitwise_xor_(_bits(base))
-    try:
+    as the next base. Raises on every rank when the forwarding rank's sender is neither a :class:`WeightSyncPool` nor a
+    :class:`VLLMWeightSyncClient`."""
+    push = DeltaPush(model, sender)
+    with push.xor_shards() as delta:
         yield delta
-    finally:
-        if delta:
-            for shard, base in zip(shards, state.bits, strict=True):
-                _bits(shard).bitwise_xor_(_bits(base))
-    if state.bits is None:
-        state.bits = [shard.clone() for shard in shards]
-    else:
-        for shard, base in zip(shards, state.bits, strict=True):
-            base.copy_(shard)
-    state.pushes += 1
+    push.commit()
 
 
 def build_delta_entry(name: str, mask: torch.Tensor) -> tuple[str, torch.Tensor] | None:
