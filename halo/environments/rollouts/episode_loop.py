@@ -12,12 +12,14 @@ from typing import Any
 
 import backoff
 
+from halo.config_validation import present
 from halo.environments.environment_base import AsyncEnvironmentBase, EnvironmentBase
 from halo.environments.episodes.candidate_logprobs import CandidateLogprobs
 from halo.environments.episodes.episode_keys import EPISODE_ERROR_KEY, LAST_TURN_KEY
 from halo.environments.episodes.messages import EnvStep, Trajectory
 from halo.environments.episodes.reasoning_effort import EpisodeEffort
 from halo.environments.rollout_config import RolloutConfig
+from halo.environments.rollouts.token_carry import TokenCarry
 from halo.inference.openai_client import TRANSIENT_CLIENT_ERROR_CODES
 from halo.inference.response import ENGINE_CUT_FINISH_REASONS, FINISH_REASON_ABORT, FINISH_REASON_LENGTH
 from halo.rewards.samples import CUT_TOOL_CALLS_KEY
@@ -330,19 +332,25 @@ async def play_episode(
     turns: list[TurnGeneration] = []
     generated = 0
     lost: Exception | None = None
+    carry = TokenCarry() if rollout.token_carry else None
     try:
         for _ in range(env.max_turns):
             # Both caps narrowed to what the output budget has left; none once it holds no turn.
             caps = effort.turn_caps(generated)
             if step.done or caps is None:
                 break
+            prefix = carry.prefix_for(step.observation) if carry is not None else None
             try:
-                gen = await request_turn(step.observation, replace(rollout, **caps), effort)
+                gen = await request_turn(
+                    step.observation, replace(rollout, **caps), effort, **present(prefix_token_ids=prefix)
+                )
             except Exception as exc:
                 if not keep_lost(exc):
                     raise
                 lost = exc
                 break
+            if carry is not None:
+                carry.record(step.observation, gen.prompt_token_ids, gen.token_ids)
             turns.append(gen)
             generated += gen.tokens
             step_ctx = step_context_from_generation(

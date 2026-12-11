@@ -64,6 +64,9 @@ class RolloutConfig:
     """Capture the sampled token ids and the engine's rendered prompt ids, so training uses what the server rendered
     and the model emitted. Off in a hand-built config; ``get_rollout_config`` derives it from
     ``train_on_sampled_tokens``."""
+    token_carry: bool = False
+    """Each turn's request names the previous turn's prompt and sampled ids, which a server running the
+    ``halo_runtime_token_carry`` patch prompts the turn with in place of re-rendering the history."""
     capture_candidate_logprobs: int = 0
     """Candidate log-probs requested per generated token (score centering's ``K``) on SGLang; 0 = none. Needs
     ``capture_token_ids``, which the candidates align with."""

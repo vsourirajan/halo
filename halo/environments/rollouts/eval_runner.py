@@ -43,6 +43,7 @@ from halo.environments.rollouts.episode_loop import (
     is_engine_fault,
     play_episode,
 )
+from halo.environments.rollouts.token_carry import PREFIX_FIELD
 from halo.environments.tools.accounting import TOTAL_TOOL_CALLS_KEY
 from halo.inference.openai_client import chat_completion
 from halo.inference.response import FINISH_REASON_LENGTH
@@ -230,13 +231,16 @@ async def _request_turn(
     rollout: RolloutConfig,
     effort: EpisodeEffort,
     tools: list[dict[str, Any]] | None = None,
+    prefix_token_ids: list[int] | None = None,
 ) -> TurnGeneration:
     """The tools are read per turn, after the reset: an MCP environment learns its tools only when the first reset
-    connects to the server. ``tools`` replaces them for this request."""
+    connects to the server. ``tools`` replaces them for this request; ``prefix_token_ids`` are the ids its prompt
+    continues."""
     schema = env.get_tools_schema() if tools is None else tools
+    body = {**extra_body, PREFIX_FIELD: prefix_token_ids} if prefix_token_ids else extra_body
     try:
         return await generate_turn(
-            partial(_chat_turn, client, messages, schema or None, rollout, effort, extra_body),
+            partial(_chat_turn, client, messages, schema or None, rollout, effort, body),
             rollout,
             retry_on=(APIStatusError,),
             giveup=_is_terminal_for_eval,

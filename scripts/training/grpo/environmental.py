@@ -90,6 +90,7 @@ from halo.environments.rollout_config import (
     verify_template_reads_preserve_thinking,
     verify_template_states_effort,
 )
+from halo.environments.rollouts.token_carry import TOKEN_CARRY_PATCH
 from halo.model_loading.parallel.frozen_models import (
     load_reference_model_for_on_policy_grpo,
     reject_unfit_on_policy_reference,
@@ -229,7 +230,8 @@ def server_requirements(async_config: AsyncRolloutConfig, environment, model) ->
         candidate_logprobs=async_config.candidate_logprobs_width(),
         pushes_base=pushes_base(model, adapter_sync=async_config.rollout_adapter_sync),
         model_types=config_model_types(model.config),
-        patches=frozenset(required_patches[t] for t in config_model_types(model.config) if t in required_patches),
+        patches=frozenset(required_patches[t] for t in config_model_types(model.config) if t in required_patches)
+        | ({TOKEN_CARRY_PATCH} if async_config.rollout_token_carry else frozenset()),
         llama_4_scale_start=llama_4_query_scale_start(model.config),
     )
 

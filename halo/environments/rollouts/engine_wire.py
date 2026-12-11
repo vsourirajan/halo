@@ -13,6 +13,7 @@ from halo.environments.rollout_config import (
     RolloutConfig,
 )
 from halo.environments.rollouts.episode_loop import TurnGeneration, describe_exception
+from halo.environments.rollouts.token_carry import PREFIX_FIELD
 from halo.inference.response import FINISH_REASON_LENGTH, get_finish_reason, get_reasoning_text
 from halo.log import warn_once
 
@@ -294,8 +295,10 @@ def build_payload(
     config: RolloutConfig,
     reasoning_effort: str | None = None,
     tools: list[dict] | None = None,
+    prefix_token_ids: list[int] | None = None,
 ) -> dict[str, Any]:
-    """``config.max_thinking_tokens`` carries the turn's engine cap (:func:`generation_control_fields`)."""
+    """``config.max_thinking_tokens`` carries the turn's engine cap (:func:`generation_control_fields`);
+    ``prefix_token_ids`` are the ids the prompt continues (:class:`TokenCarry`)."""
     payload: dict[str, Any] = {
         "messages": messages,
         "temperature": config.temperature,
@@ -307,6 +310,8 @@ def build_payload(
         payload["model"] = config.model_name
     if tools:
         payload["tools"] = tools
+    if prefix_token_ids:
+        payload[PREFIX_FIELD] = list(prefix_token_ids)
     payload.update(generation_control_fields(config, reasoning_effort))
     return payload
 

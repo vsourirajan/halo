@@ -7,9 +7,11 @@ import types
 from dataclasses import dataclass
 
 import numpy as np
+import pytest
 from pydantic import BaseModel
 
 from halo.environments.episodes.candidate_logprobs import NO_CANDIDATE_ID, parse_vllm_candidates
+from tests.common.repo import load_script_module
 
 _PATCH_DIR = "docker/vllm/runtime_patches"
 _PROTOCOL_MOD = "vllm.entrypoints.openai.chat_completion.protocol"
@@ -38,19 +40,8 @@ class _FakeSamplingParams:
         self.flat_logprobs = False
 
 
-def _import_patch_module():
-    from pathlib import Path
-
-    patch_dir = str(Path(__file__).resolve().parents[3] / _PATCH_DIR)
-    if patch_dir not in sys.path:
-        sys.path.insert(0, patch_dir)
-    import halo_runtime_flat_top_logprobs  # type: ignore[import-not-found]
-
-    return halo_runtime_flat_top_logprobs
-
-
 def test_runtime_patch_roundtrips_pydantic_and_candidate_logprobs():
-    patch_mod = _import_patch_module()
+    patch_mod = load_script_module(f"{_PATCH_DIR}/halo_runtime_flat_top_logprobs.py", register=True)
 
     class ChatCompletionRequest(BaseModel):
         model: str = "gemma-4"
@@ -137,7 +128,9 @@ def test_runtime_patch_roundtrips_pydantic_and_candidate_logprobs():
             logprobs=[-0.5, -0.1, -0.8, -1.2, -0.3, -0.2, -0.9],
         )
         resp_native = asyncio.run(server.chat_completion_full_generator(req_flat, flat_input))
-        parsed_native = parse_vllm_candidates(resp_native.model_dump()["choices"][0]["flat_top_logprobs"], tokens=2, k=3)
+        parsed_native = parse_vllm_candidates(
+            resp_native.model_dump()["choices"][0]["flat_top_logprobs"], tokens=2, k=3
+        )
         assert parsed_native is not None
         assert parsed_native.ids.tolist() == [[101, 102, 103], [201, 202, NO_CANDIDATE_ID]]
         assert np.allclose(parsed_native.logps[1, :2], [-0.2, -0.9], atol=1e-5)
@@ -152,23 +145,14 @@ def test_runtime_patch_roundtrips_pydantic_and_candidate_logprobs():
 def test_runtime_sitecustomize_preserves_stock_vllm_image_identity_patch():
     """Stock ``vllm_image_identity_patch.py`` runs ``','.join(sorted(sys.modules['sitecustomize']._PATCHES.values()))``;
     every value in runtime ``sitecustomize._PATCHES`` must stay a plain ``str`` so ``/server_info`` reports identity."""
-    import importlib.util
-    from pathlib import Path
-
-    repo_root = Path(__file__).resolve().parents[3]
-    rt_path = repo_root / "docker/vllm/runtime_patches/sitecustomize.py"
-    id_path = repo_root / "docker/vllm/patches/vllm_image_identity_patch.py"
-
     saved_meta = list(sys.meta_path)
     saved_mods = {k: sys.modules.get(k) for k in ("sitecustomize", "vllm", "vllm.envs")}
     try:
-        spec = importlib.util.spec_from_file_location("_test_rt_sitecustomize", rt_path)
-        assert spec is not None and spec.loader is not None
-        rt_mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(rt_mod)
+        rt_mod = load_script_module(f"{_PATCH_DIR}/sitecustomize.py", "_test_rt_sitecustomize")
 
         assert all(isinstance(v, str) for v in rt_mod._PATCHES.values())
         assert "halo_runtime_flat_top_logprobs" in rt_mod._PATCHES[_PROTOCOL_MOD]
+        assert "halo_runtime_token_carry" in rt_mod._PATCHES[_PROTOCOL_MOD]
 
         vllm_mod = types.ModuleType("vllm")
         vllm_mod.__version__ = "0.32.0"
@@ -180,15 +164,13 @@ def test_runtime_sitecustomize_preserves_stock_vllm_image_identity_patch():
         sys.modules["vllm"] = vllm_mod
         sys.modules["vllm.envs"] = envs_mod
 
-        id_spec = importlib.util.spec_from_file_location("_test_vllm_identity", id_path)
-        assert id_spec is not None and id_spec.loader is not None
-        id_mod = importlib.util.module_from_spec(id_spec)
-        id_spec.loader.exec_module(id_mod)
+        id_mod = load_script_module("docker/vllm/patches/vllm_image_identity_patch.py", "_test_vllm_identity")
         id_mod.apply()
 
         identity = envs_mod.environment_variables["VLLM_HALO_PATCHES"]()
         assert identity.startswith("0.32.0|")
         assert "halo_runtime_flat_top_logprobs" in identity
+        assert "halo_runtime_token_carry" in identity
     finally:
         sys.meta_path[:] = saved_meta
         for k, prev in saved_mods.items():
@@ -196,3 +178,7 @@ def test_runtime_sitecustomize_preserves_stock_vllm_image_identity_patch():
                 sys.modules.pop(k, None)
             else:
                 sys.modules[k] = prev
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

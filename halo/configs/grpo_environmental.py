@@ -32,6 +32,7 @@ from halo.env import DEFAULT_NCCL_TIMEOUT_MINUTES, WATCHDOG_WARN_FRACTION, nccl_
 from halo.environments.rollout_config import (
     ENABLE_THINKING,
     SGLANG_BACKEND,
+    VLLM_BACKEND,
     RolloutBackend,
     RolloutConfig,
 )
@@ -342,6 +343,16 @@ class AsyncRolloutConfig(
             "--return-tokens-as-token-ids (SGLang no flag), and a trajectory with an uncaptured turn falls back to "
             "one re-tokenized row, or is dropped under an environment whose view rewrites earlier turns, which "
             "requires this field. See agent-docs/training-methods/async-grpo/objective.md#training-rows."
+        },
+    )
+    rollout_token_carry: bool = field(
+        default=RolloutConfig.token_carry,
+        metadata={
+            "help": "Token-in-token-out turns: a request that extends its conversation's last one names that turn's "
+            "prompt and sampled ids, and the vLLM server (runtime patch halo_runtime_token_carry) prompts the turn "
+            "with them followed by the template's render of what was appended, so no turn re-tokenizes its history. "
+            "Needs train_on_sampled_tokens and the vLLM backend. "
+            "See agent-docs/infrastructure/rollout-servers.md#token-carry."
         },
     )
     routing_replay: Literal["none", "recompute", "rollout"] = field(
@@ -667,6 +678,12 @@ class AsyncRolloutConfig(
                 "rollout_max_thinking_tokens is not supported with rollout_backend='sglang': the "
                 "thinking_token_budget request field is vLLM-only and SGLang would silently ignore it, "
                 "leaving reasoning uncapped. Steer with the environment's reasoning_effort instead."
+            )
+        if self.rollout_token_carry and (not self.train_on_sampled_tokens or self.rollout_backend != VLLM_BACKEND):
+            raise ValueError(
+                "rollout_token_carry: true carries each turn's captured prompt and sampled ids into the next request, "
+                "which needs train_on_sampled_tokens: true (the capture) and rollout_backend: 'vllm' (the server "
+                "patch). Set both, or rollout_token_carry: false."
             )
 
     def _validate_rollout_servers(self, owner: str) -> None:

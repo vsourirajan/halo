@@ -527,6 +527,30 @@ that the gpt-oss parser plugins drive Model Runner V2's budget, that `EngineArgs
 per-family [config-schema parity](#config-schema-parity). A green build is what proves the server can
 be synced.
 
+### Token carry
+
+`rollout_token_carry` makes multi-turn rollouts token-in-token-out on vLLM. Each conversation (an episode, or one
+agent of an organization) keeps its last request's messages and the ids that turn ended on: the engine's prompt ids
+followed by its sampled ids (`halo/environments/rollouts/token_carry.py`). A request that sends those messages
+unchanged, then the reply, then anything more names the ids as `halo_prefix_token_ids`; one whose view rewrote an
+earlier message (compaction, an elided tool result) names none and is rendered as usual. Reasoning a view drops is
+not a rewrite: the carried ids keep it.
+
+The runtime patch `halo_runtime_token_carry` (`docker/vllm/runtime_patches/`, no image rebuild) adds that request
+field and wraps the renderer's `preprocess_chat` and the HF renderer's `render_messages_async`. Beside the request's
+own render, the template renders the conversation through its last assistant message without a generation prompt as
+text only, untokenized, and the conversation before its first assistant message with one, whose ids are cached per
+opening (4,096 per server: every later turn and every sample of a prompt reuses them). A carried request costs about
+a fifth more render time than an uncarried one, not twice. The prompt becomes the carried ids, their closing stop
+token replaced by the template's text from the last stop token of the prefix render on, tokenized alone and checked
+against the end of the request's own ids (the stop set is the tokenizer's eos and the generation config's
+`eos_token_id`, so Gemma 4's `<|tool_response>` and `<turn|>` count). A request whose carried ids do not open with the
+first turn's render, whose template renders disagree on the prefix, or whose prefix render times out keeps the
+template render; the server logs a `token carry tally` warning every 200 carried requests (outcomes, extra render
+milliseconds per request) and the first five fallbacks of each kind. A timeout on the request's own render still
+fails it. The trainer's per-turn rows read the engine's prompt ids, so they train on the spliced prompts unchanged, and
+the startup preflight refuses a server whose identity row lacks the patch.
+
 ### Partly loaded layers
 
 vLLM's layerwise reload counts every tensor a module holds, less the names on its skip list

@@ -10,6 +10,7 @@ from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import Any, Literal
 
+from halo.config_validation import present
 from halo.environments.environment_base import build_action_message
 from halo.environments.episodes.episode_keys import EPISODE_ERROR_KEY
 from halo.environments.episodes.messages import (
@@ -49,6 +50,7 @@ from halo.environments.rollouts.episode_loop import (
     describe_exception,
     step_context_from_generation,
 )
+from halo.environments.rollouts.token_carry import TokenCarry
 from halo.environments.tools.accounting import SUCCESSFUL_TOOL_CALLS_KEY, TOTAL_TOOL_CALLS_KEY
 from halo.environments.tools.definitions import NativeToolCall, ToolArgumentError
 from halo.inference.response import ENGINE_CUT_FINISH_REASONS
@@ -126,7 +128,8 @@ class OrganizationSettings:
 class OrgAgent:
     """One agent: ``trace`` holds every message it read or wrote and ``trace_clocks`` its clock at each, ``context``
     what its next request sends (compaction rewrites it), ``window`` the ids the engine holds prefilled for it
-    (``None`` where the engine returns none). ``stopped`` is final."""
+    (``None`` where the engine returns none), ``carry`` its last turn's ids for the next request to continue.
+    ``stopped`` is final."""
 
     name: str
     role: str
@@ -136,6 +139,7 @@ class OrgAgent:
     trace: list[Message] = field(default_factory=list)
     trace_clocks: list[AgentClock] = field(default_factory=list)
     context: list[Message] = field(default_factory=list)
+    carry: TokenCarry = field(default_factory=TokenCarry)
     inbox: list[Delivery] = field(default_factory=list)
     wake: asyncio.Event = field(default_factory=asyncio.Event)
     state: AgentState = "running"
@@ -512,9 +516,13 @@ class Organization:
         if caps is None or not self._admit_turn():
             return
         tools = self._tool_schemas(agent)
-        gen = await self._generate(agent, self._view(agent), caps, tools)
+        messages = self._view(agent)
+        prefix = agent.carry.prefix_for(messages) if self._rollout.token_carry else None
+        gen = await self._generate(agent, messages, caps, tools, prefix)
         if gen is None:
             return
+        if self._rollout.token_carry:
+            agent.carry.record(messages, gen.prompt_token_ids, gen.token_ids)
         self._charge_turn(agent, gen, ended_before)
         message = build_action_message(
             gen.text,
@@ -578,12 +586,23 @@ class Organization:
         return [m.to_dict(include_thinking=True) for m in view]
 
     async def _generate(
-        self, agent: OrgAgent, messages: list[dict[str, Any]], caps: dict[str, int | None], tools: list[dict[str, Any]]
+        self,
+        agent: OrgAgent,
+        messages: list[dict[str, Any]],
+        caps: dict[str, int | None],
+        tools: list[dict[str, Any]],
+        prefix_token_ids: list[int] | None = None,
     ) -> TurnGeneration | None:
         """``None`` when ``keep_lost`` takes the failure: the agent stops, and the CEO's loss before the task ended ends
         it."""
         try:
-            return await self._request_turn(messages, replace(self._rollout, **caps), self._effort, tools=tools)
+            return await self._request_turn(
+                messages,
+                replace(self._rollout, **caps),
+                self._effort,
+                tools=tools,
+                **present(prefix_token_ids=prefix_token_ids),
+            )
         except Exception as exc:
             if not self._keep_lost(exc):
                 raise

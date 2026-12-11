@@ -341,11 +341,20 @@ class EnvironmentActor:
         config: RolloutConfig,
         effort: EpisodeEffort,
         tools: list[dict[str, Any]] | None = None,
+        prefix_token_ids: list[int] | None = None,
     ) -> TurnGeneration:
         """A genuine client 4xx or a shutdown error is terminal; any other transport or engine fault retries. ``tools``
-        replaces the environment's schema for this request."""
+        replaces the environment's schema for this request; ``prefix_token_ids`` are the ids its prompt continues."""
         return await generate_turn(
-            partial(self._generate, client, server_url, messages, config, effort.level, **present(tools=tools)),
+            partial(
+                self._generate,
+                client,
+                server_url,
+                messages,
+                config,
+                effort.level,
+                **present(tools=tools, prefix_token_ids=prefix_token_ids),
+            ),
             config,
             retry_on=(TimeoutError, aiohttp.ClientError, RuntimeError),
             giveup=_should_giveup,
@@ -361,11 +370,12 @@ class EnvironmentActor:
         config: RolloutConfig,
         reasoning_effort: str | None = None,
         tools: list[dict[str, Any]] | None = None,
+        prefix_token_ids: list[int] | None = None,
     ) -> TurnGeneration:
         """One chat-completions request, and a ``/detokenize`` for a call cut at the cap, each under
         ``config.request_timeout`` of engine-serving time. Raw aiohttp, since the server URL is chosen per call."""
         url = _http_url(server_url.rstrip("/"))
-        payload = self._build_payload(messages, config, reasoning_effort, tools)
+        payload = self._build_payload(messages, config, reasoning_effort, tools, prefix_token_ids)
 
         async def _exchange() -> dict:
             async with client.post(f"{url}/v1/chat/completions", json=payload) as resp:
@@ -395,8 +405,11 @@ class EnvironmentActor:
         config: RolloutConfig,
         reasoning_effort: str | None = None,
         tools: list[dict[str, Any]] | None = None,
+        prefix_token_ids: list[int] | None = None,
     ) -> dict[str, Any]:
-        return build_payload(messages, config, reasoning_effort, self._tools_schema if tools is None else tools)
+        return build_payload(
+            messages, config, reasoning_effort, self._tools_schema if tools is None else tools, prefix_token_ids
+        )
 
     async def shutdown(self):
         """Idempotent; called by RolloutManager.shutdown."""
