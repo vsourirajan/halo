@@ -13,6 +13,7 @@ from functools import wraps
 from typing import Any
 
 import numpy as np
+from pydantic.fields import FieldInfo
 
 _PROTOCOL_MOD = "vllm.entrypoints.openai.chat_completion.protocol"
 _SERVING_MOD = "vllm.entrypoints.openai.chat_completion.serving"
@@ -30,7 +31,7 @@ def encode_flat_top_logprobs(logprobs: Any, k: int) -> dict[str, Any]:
 
     flat_cls = None
     try:
-        from vllm.logprobs import FlatLogprobs
+        from vllm.logprobs import FlatLogprobs  # noqa: PLC0415 — vLLM-only lazy import
 
         flat_cls = FlatLogprobs
     except ImportError:
@@ -43,7 +44,7 @@ def encode_flat_top_logprobs(logprobs: Any, k: int) -> dict[str, Any]:
         and hasattr(logprobs, "logprobs")
     )
     if is_flat:
-        for i, (start, end) in enumerate(zip(logprobs.start_indices, logprobs.end_indices)):
+        for i, (start, end) in enumerate(zip(logprobs.start_indices, logprobs.end_indices, strict=True)):
             stop = min(end, start + 1 + k)
             ids[i, : stop - start - 1] = logprobs.token_ids[start + 1 : stop]
             values[i, : stop - start - 1] = logprobs.logprobs[start + 1 : stop]
@@ -64,13 +65,13 @@ def encode_flat_top_logprobs(logprobs: Any, k: int) -> dict[str, Any]:
     }
 
 
-def _add_pydantic_or_attr_field(cls: type, name: str, annotation: Any, default: Any, description: str | None = None) -> bool:
+def _add_pydantic_or_attr_field(
+    cls: type, name: str, annotation: Any, default: Any, description: str | None = None
+) -> bool:
     """Attach a field to a Pydantic v2 model (rebuilding its schema) or a plain class. Returns True if newly added."""
     if hasattr(cls, "model_fields"):
         if name in cls.model_fields:
             return False
-        from pydantic.fields import FieldInfo
-
         info = FieldInfo(annotation=annotation, default=default, description=description)
         cls.model_fields[name] = info
         cls.__annotations__ = {**getattr(cls, "__annotations__", {}), name: annotation}
@@ -97,6 +98,7 @@ def _patch_protocol(protocol_mod: Any) -> None:
         )
         orig_to_sp = getattr(req_cls, "to_sampling_params", None)
         if added_req and orig_to_sp is not None and not getattr(orig_to_sp, "_halo_flat_wrapped", False):
+
             @wraps(orig_to_sp)
             def _to_sampling_params(self, *args, **kwargs):
                 sampling_params = orig_to_sp(self, *args, **kwargs)
@@ -165,7 +167,7 @@ def _patch_serving(serving_mod: Any) -> None:
                 _FLAT_STATE.reset(token)
 
             if want_flat and hasattr(response, "choices") and state["encoded"]:
-                for choice, flat in zip(response.choices, state["encoded"]):
+                for choice, flat in zip(response.choices, state["encoded"], strict=False):
                     if getattr(choice, "flat_top_logprobs", None) is None:
                         choice.flat_top_logprobs = flat
             return response

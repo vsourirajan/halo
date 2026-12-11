@@ -44,5 +44,12 @@ def test_a_family_without_a_gpu_row_is_refused_with_its_reason(config):
     reject_unsyncable_config(config, "vllm", "bf16")
 
 
+def test_online_needs_no_gpu_row_and_is_refused_off_vllm():
+    """vLLM requantizes the pushed bf16 itself, so any family may serve online; SGLang has no such reload."""
+    reject_unsyncable_config(Qwen3MoeConfig(), "vllm", "online")
+    with pytest.raises(ValueError, match="only vLLM requantizes"):
+        reject_unsyncable_config(Qwen3MoeConfig(), "sglang", "online")
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

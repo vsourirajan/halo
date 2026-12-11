@@ -17,6 +17,8 @@ TOOLKIT_PREFIXES = ("HALO_", "DIST_", "VLLM_", "SGLANG_", "NVLINK_", "EP_")
 # Rows the catalogue documents that the toolkit never reads, each with the reader that consumes it.
 THIRD_PARTY_ROWS = {
     "WANDB_RESUME": "read by the wandb SDK; the row exists to pair it with WANDB_RUN_ID",
+    "HALO_VLLM_LAYERWISE_IN_PLACE": "read by the vLLM server's runtime patch under docker/vllm/runtime_patches",
+    "HALO_VLLM_SPLIT_LOGPROBS": "read by the vLLM server's runtime patch under docker/vllm/runtime_patches",
     "HALO_SCRATCH": "consumed by the Makefile and compose files on the host; derives the in-container HALO_DATA_ROOT",
     "VLLM_USE_V2_MODEL_RUNNER": (
         "read by the vLLM server; the row exists because a 0 there overrides the image's pinned Model Runner V2, "

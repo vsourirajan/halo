@@ -294,8 +294,14 @@ def pushes_base(model: torch.nn.Module, *, adapter_sync: bool) -> bool:
 
 
 def _reject_unquantizable_rollout(config, backend: str, precision: RolloutWeightPrecision) -> None:
-    """Refuses ``rollout_weight_precision: fp8_block`` on a family no GPU row has validated it for."""
-    if precision == "bf16":
+    """Refuses ``rollout_weight_precision: fp8_block`` on a family no GPU row has validated it for, and ``online`` off
+    vLLM, the one engine whose reload requantizes a pushed bf16 layer."""
+    if precision == "online" and backend != "vllm":
+        raise ValueError(
+            f"rollout_weight_precision='online' with rollout_backend={backend!r} is refused: only vLLM requantizes "
+            f"pushed bf16 weights into a layer it quantized at load. Set rollout_weight_precision: bf16."
+        )
+    if precision != "fp8_block":
         return
     if (reason := fp8_rollout_refusal(config)) is not None:
         raise ValueError(
@@ -533,6 +539,9 @@ def _send_ep_expert_weights(
             del param_data  # the loop's last binding would hold one tensor through the next gather
         # Released before the next layer's gather finishes, so only the issued-ahead assemblies are alive beside it.
         del gathered
+    if stream is not None:
+        # A rank that forwards nothing never waits on the side stream, whose last sends still read the shards.
+        torch.cuda.current_stream().wait_stream(stream)
 
 
 def _send_engine_loaded_buffers(ep_layers: dict[str, EPMoELayerBase], forwarder: _HubForwarder | None, config) -> None:
@@ -551,12 +560,14 @@ def _shard0_rows(rows: int, world: int) -> list[int]:
     return [max(0, min(step, rows - rank * step)) for rank in range(world)]
 
 
-def _coalesces(data: torch.Tensor) -> bool:
+def _is_coalescible(data: torch.Tensor) -> bool:
+    """A 1-D-mesh ``Shard(0)`` DTensor; a ``_StridedShard`` compares equal to ``Shard(0)`` but is not row-contiguous."""
     return (
         isinstance(data, DTensor)
         and data.ndim > 0
         and data.device_mesh.ndim == 1
-        and tuple(data.placements) == (Shard(0),)
+        and type(data.placements[0]) is Shard
+        and data.placements[0].dim == 0
     )
 
 
@@ -614,7 +625,7 @@ def _send_dense_weights(
         if id(param) in folds:
             folded.add(id(param))
         data = lora_folded_data(param, folds)
-        if budget and _coalesces(data):
+        if budget and _is_coalescible(data):
             if pending and data.device_mesh != pending[0][1].device_mesh:
                 drain()
             pending.append((name, data))

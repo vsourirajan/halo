@@ -36,9 +36,7 @@ def _worker(rank: int, out: str) -> None:
     gathered = _gather_shard0(group, keep=True)
     dropped = _gather_shard0(group, keep=False)
     reference = [data.full_tensor() for _, data in group]
-    torch.save(
-        {"gathered": gathered, "dropped": dropped, "reference": reference}, os.path.join(out, f"rank{rank}.pt")
-    )
+    torch.save({"gathered": gathered, "dropped": dropped, "reference": reference}, os.path.join(out, f"rank{rank}.pt"))
 
 
 def test_the_coalesced_gather_rebuilds_each_parameter_as_full_tensor_does(tmp_path):

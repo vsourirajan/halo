@@ -215,6 +215,7 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
             quantization=(model["quantization"] or "") if "quantization" in model else None,
             instance_id=config.get("instance_id"),
             pipeline_stages=config.get("parallel_config", {}).get("pipeline_parallel_size"),
+            patches=frozenset(filter(None, patches.split(","))) if engine_build else frozenset(),
             # The scale is read off config.llama_4_scaling, which only the params.json (Mistral-format) config sets.
             # The reply names the launch flag, not the format ``auto`` resolved to, so only ``mistral`` is known scaled.
             scales_llama_4_queries=model["config_format"] == "mistral" if "config_format" in model else None,
