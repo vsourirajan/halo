@@ -66,5 +66,35 @@ def test_the_endpoint_defaults_to_vllm_server_url(monkeypatch, tmp_path):
     assert args.seeds == [0]
 
 
+def test_dataset_config_is_parsed_and_forwarded_to_hub_loader(monkeypatch, tmp_path):
+    args = eval_fullsuite.parse_args(
+        [
+            "--dataset",
+            "org/suite",
+            "--dataset_config",
+            "test",
+            "--split",
+            "test",
+            "--model",
+            "policy",
+            "--base_url",
+            "http://h:8000/v1",
+            "--output_dir",
+            str(tmp_path),
+        ]
+    )
+    assert args.dataset_config == "test"
+    seen = {}
+
+    def fake_load(dataset, config=None, *, split=None):
+        seen.update(dataset=dataset, config=config, split=split)
+        return [{"id": "r0", "environment": "litmus", "eval_group": "litmus/test"}]
+
+    monkeypatch.setattr(eval_fullsuite, "load_dataset", fake_load)
+    rows = eval_fullsuite.load_rows(args.dataset, args.split, args.dataset_config)
+    assert seen == {"dataset": "org/suite", "config": "test", "split": "test"}
+    assert rows == {"r0": {"environment": "litmus", "eval_group": "litmus/test"}}
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

@@ -46,6 +46,7 @@ SOLVED_REWARD = 1.0 - 1e-9
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument("--dataset", required=True, help="Suite rows: a HuggingFace dataset id or a local jsonl.")
+    p.add_argument("--dataset_config", default=None, help="Hub dataset config holding the suite (e.g. 'test').")
     p.add_argument("--split", default=None, help="Dataset split (default: eval_env.py's).")
     p.add_argument(
         "--base_url",
@@ -117,6 +118,8 @@ def run_pass(args: argparse.Namespace, config: Path, seed: int) -> Path:
     ]
     if args.split:
         cmd += ["--split", args.split]
+    if args.dataset_config:
+        cmd += ["--config", args.dataset_config]
     env = {**os.environ, "HALO_EVAL_EXTRA_BODY": json.dumps({"seed": seed})}
     subprocess.run(cmd, check=True, cwd=REPO_ROOT, env=env)
     return out
@@ -163,14 +166,14 @@ def summarize(passes: dict[int, list[dict]], rows: dict[str, dict]) -> dict:
     return {"seeds": list(passes), "errors": errors, "groups": summary}
 
 
-def load_rows(dataset: str, split: str | None) -> dict[str, dict]:
+def load_rows(dataset: str, split: str | None, config: str | None = None) -> dict[str, dict]:
     """Each suite row's environment and eval group, from the local jsonl or the hub dataset the passes read."""
     path = Path(dataset)
     if path.is_file():
         with path.open() as fh:
             records = [json.loads(line) for line in fh if line.strip()]
     else:
-        records = load_dataset(dataset, split=split or DEFAULT_SPLIT)
+        records = load_dataset(dataset, config, split=split or DEFAULT_SPLIT)
     return {r["id"]: {"environment": r["environment"], "eval_group": r.get("eval_group")} for r in records}
 
 
@@ -179,7 +182,7 @@ def main(argv: list[str] | None = None) -> dict:
     Path(args.output_dir).mkdir(parents=True, exist_ok=True)
     config = effective_config(args)
     passes = {seed: json.loads(run_pass(args, config, seed).read_text()) for seed in args.seeds}
-    summary = summarize(passes, load_rows(args.dataset, args.split))
+    summary = summarize(passes, load_rows(args.dataset, args.split, args.dataset_config))
     (Path(args.output_dir) / "summary.json").write_text(json.dumps(summary, indent=1))
     k = len(args.seeds)
     for name, s in summary["groups"].items():
