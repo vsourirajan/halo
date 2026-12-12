@@ -1,0 +1,51 @@
+# Full-suite eval contract for Gemma-4 26B-A4B under the MixRL mixture environment: each row is routed to its environment
+# by its `environment` column (litmus closed-book, drug_discovery workbench with tools, anchor tool-less) and graded by its
+# `grading_mode`. Sampling is Gemma 4's recommended temperature 1.0, top_p 0.95, top_k 64.
+# Run it with scripts/environments/inference/eval_fullsuite.py against a server started by
+# scripts/environments/inference/serve_vllm_eval.sh (vLLM with docker/vllm/runtime_patches on PYTHONPATH, which carries
+# each turn's prompt and sampled ids into the next request).
+
+# --- Model (tokenizer and config the eval resolves; eval_fullsuite.py --base_model overrides it) ---
+model_name_or_path: google/gemma-4-26B-A4B-it
+attn_implementation: sdpa
+
+# --- Environment ---
+environment_type: mixture
+max_turns: 16
+environment_kwargs:
+  tool_error_penalty: 0.0
+  carry_reasoning: true
+  carry_reasoning_scope: all
+  environments:
+    litmus:
+      environment_type: litmus
+      environment_kwargs:
+        max_turns: 1
+    drug_discovery:
+      environment_type: drug_discovery
+    anchor:
+      environment_type: drug_discovery
+      environment_kwargs:
+        workbench_tools: false
+        max_turns: 1
+
+# --- Generation ---
+rollout_thinking: true
+rollout_chat_template_kwargs:
+  enable_thinking: true
+  preserve_thinking: true
+rollout_temperature: 1.0
+rollout_top_p: 0.95
+rollout_top_k: 64
+rollout_max_tokens: 9216
+rollout_max_thinking_tokens: 7168
+rollout_max_answer_tokens: 2048
+rollout_max_episode_tokens: 32768
+rollout_reasoning_end_token: <channel|>
+rollout_token_carry: true
+
+# --- Server timeouts (one request is one turn) ---
+rollout_connection_timeout: 900.0
+request_timeout: 1800.0
+max_retries: 1
+episode_timeout: 3600
