@@ -1,0 +1,149 @@
+# Environmental GRPO — Gemma-4 26B-A4B full fine-tune on the MixRL mixture (Litmus, drug discovery, anchors), 2 nodes.
+# Each row is routed by its `environment` column to its environment below and graded by its `grading_mode`.
+# Serve with scripts/environments/inference/serve_vllm_eval.sh's flags plus --weight-transfer-config '{"backend":"nccl"}':
+#   8 single-GPU vLLM servers on the second node, ports 8000-8007 (edit the urls below to that node's address).
+# Launch on the training node: torchrun --nproc_per_node=8 scripts/training/grpo/environmental.py <this config>
+# Evaluate a checkpoint with competition/eval.sh (the dataset's "test" config).
+
+# --- Model ---
+model_name_or_path: google/gemma-4-26B-A4B-it
+seed: 43
+attn_implementation: sdpa
+
+# --- Parallelism (8 train GPUs, EP8) ---
+expert_parallel_size: 8
+fsdp_reshard_after_forward: false
+checkpoint_dense_rows: true
+ep_buffer_backend: legacy
+fp32_experts: false
+use_peft: false
+
+# --- Environment ---
+environment_type: mixture
+max_turns: 16
+environment_kwargs:
+  tool_error_penalty: 0.0
+  carry_reasoning: true
+  carry_reasoning_scope: all
+  environments:
+    litmus:
+      environment_type: litmus
+      environment_kwargs:
+        max_turns: 1
+    drug_discovery:
+      environment_type: drug_discovery
+    anchor:
+      environment_type: drug_discovery
+      environment_kwargs:
+        workbench_tools: false
+        max_turns: 1
+
+# --- Rollout servers ---
+rollout_server_configs:
+- url: "http://localhost:8000"
+  group_port: 51216
+- url: "http://localhost:8001"
+  group_port: 51217
+- url: "http://localhost:8002"
+  group_port: 51218
+- url: "http://localhost:8003"
+  group_port: 51219
+- url: "http://localhost:8004"
+  group_port: 51220
+- url: "http://localhost:8005"
+  group_port: 51221
+- url: "http://localhost:8006"
+  group_port: 51222
+- url: "http://localhost:8007"
+  group_port: 51223
+rollout_connection_timeout: 900.0
+request_timeout: 1800.0
+max_retries: 1
+episode_timeout: 3600
+rollout_actor_budget: 512
+rollout_token_carry: true
+
+# --- Generation ---
+rollout_thinking: true
+rollout_chat_template_kwargs:
+  enable_thinking: true
+  preserve_thinking: true
+rollout_temperature: 1.0
+rollout_top_p: 1.0
+rollout_top_k: 64
+rollout_max_tokens: 9216
+rollout_max_thinking_tokens: 7168
+rollout_max_answer_tokens: 2048
+rollout_max_episode_tokens: 32768
+max_train_row_tokens: 24576
+rollout_reasoning_end_token: <channel|>
+enable_prefetch: true
+prefetch_depth: 4
+routing_replay: rollout
+sampling_mask_replay: rollout
+
+# --- Data (the dataset's default config: "train" and the held-out "validation") ---
+dataset:
+- vsourirajan03/halo-mixrl-litmus-drug-discovery
+test_size: null
+prompt_field: prompt
+context_fields:
+- environment
+- answer_type
+- answer_format
+- output_regex
+- match
+- use_box_format
+- property_type
+- grading_mode
+- min_f1
+- distance_tol
+- workbench
+max_prompt_length: null
+
+# --- GRPO ---
+num_generations: 8
+use_chunked_grpo_logprobs: true
+loss_type: cispo
+beta: 0.0
+num_iterations: 1
+epsilon: 0.2
+epsilon_high: 5.0
+isr_veto_min: 0.0001
+isr_opsm_delta: 0.05
+skip_update_masked_frac: 0.4
+scale_rewards: group
+scale_rewards_std_floor: 0.1
+drop_degenerate_groups: true
+top_entropy_quantile: 1.0
+score_centering_top_k: 64
+
+# --- Optimization ---
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 32
+max_steps: 100
+learning_rate: 2.0e-06
+lr_scheduler_type: constant_with_warmup
+lr_scheduler_kwargs: {}
+warmup_steps: 5
+max_grad_norm: 20.0
+moe_balancing: none
+gradient_checkpointing_kwargs:
+  use_reentrant: true
+fp32_grad_reduce: false
+
+# --- Checkpoints, eval and logging ---
+save_strategy: steps
+save_steps: 20
+save_only_model: true
+eval_strategy: steps
+eval_steps: 5
+eval_on_start: true
+num_generations_eval: 1
+per_device_eval_batch_size: 4
+eval_rollout_batch_size: 4
+dataloader_drop_last: false
+logging_steps: 1
+logging_first_step: true
+log_phase_times: true
+report_to: ["none"]
