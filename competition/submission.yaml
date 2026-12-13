@@ -28,13 +28,13 @@ track: "ft-gemma"
 # Best-use tracks this project also enters, one per partner platform you used:
 #   modal, baseten, nebius (Token Factory), openrouter, firecrawl, lovable, white-circle
 # They aren't separate projects. Each is judged on its own.
-partner_tracks: []
+partner_tracks: ["nebius", "modal"]
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: ""
+title: "MixRL post-training of Gemma-4 26B-A4B for chemical reasoning and multi-turn drug discovery"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: ""
+description: "Full fine-tune of google/gemma-4-26B-A4B-it using two-node asynchronous CISPO GRPO across a three-environment mixture: LitmusBench chemical reasoning (single-turn closed-book), a five-family multi-turn drug-discovery workbench over real ChEMBL SMILES and RDKit descriptors, and Nemotron-3-Ultra general-reasoning anchors. Adds per-row MixtureEnvironment routing, Gemma-4 vLLM Rollout Routing Replay (R3), vLLM top-K score centering, token-in-token-out multi-turn token carry, full-history reasoning carry, and XOR delta weight sync. Raises 3-seed full-suite solve rate across 842 held-out test rows from 0.639 to 0.754 (+0.116), improving Litmus (+0.114), Drug Discovery (+0.128), and Anchors (+0.104)."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -54,11 +54,11 @@ base_commit: "2e91de0e3aab1387d608845ecc3ec119c7924775"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: ""       # ONE command that reproduces your result
-  config: ""        # path of the configuration it uses, if any
-  gpus: 1           # GPUs it needs, 1 to 8, on one node
-  hardware: ""      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: null     # how long the command takes on that hardware
+  command: "VLLM_SERVER_URL=http://localhost:8000/v1 PYTHONPATH=. python3 scripts/environments/inference/eval_fullsuite.py --dataset vsourirajan03/halo-mixrl-litmus-drug-discovery --dataset_config test --split test --model policy --base_model google/gemma-4-26B-A4B-it --seeds 42 43 44 --output_dir /tmp/mixrl-eval"
+  config: "examples/grpo/environmental/gemma4/vllm/gemma4-26b-a4b-mixture-eval-fullsuite.yaml"
+  gpus: 4
+  hardware: "H100"
+  minutes: 55
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -68,18 +68,22 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: ""        # what you measured, for example "tokens per second per GPU" or "task success"
-  unit: ""
-  baseline: null    # headline number WITHOUT your change (base commit, or the base model)
-  value: null       # the same WITH it
-  repeats: null     # how many times you measured each side. At least 3.
-  seed: null
-  conditions: ""    # anything else that fixes the measurement: batch size, context length, sampling settings
+  metric: "full-suite solve rate (mean@3)"
+  unit: "solve rate"
+  baseline: 0.639
+  value: 0.754
+  repeats: 3
+  seed: 43
+  conditions: "842 held-out test rows (482 Litmus official v0.1, 200 Drug Discovery across 5 families, 160 Nemotron-3-Ultra anchors), evaluated after training for 100 RL steps across seeds 42, 43, 44 with temperature=1.0, top_p=0.95, top_k=64, max_thinking_tokens=7168, max_answer_tokens=2048, max_episode_tokens=32768, preserve_thinking=true, rollout_token_carry=true, served via scripts/environments/inference/serve_vllm_eval.sh (DATA_PARALLEL=4, TP=1, SERVED_NAME=policy, MAX_MODEL_LEN=65536)."
   # Every point you measured, slowdowns included, and every point your category requires. A submission that
   # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
   # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
   # and 128k.
-  points: []        # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
+  points:
+    - {label: "ALL (842 rows, mean@3)", baseline: 0.639, value: 0.754}
+    - {label: "Litmus (482 rows, mean@3)", baseline: 0.638, value: 0.752}
+    - {label: "Drug discovery (200 rows, mean@3)", baseline: 0.673, value: 0.802}
+    - {label: "Anchors (160 rows, mean@3)", baseline: 0.598, value: 0.702}
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -102,15 +106,15 @@ optimization:
 # 5. Post-training tracks                                                                         (ft-* only)
 # ------------------------------------------------------------------------------------------------------------
 finetune:
-  checkpoint: ""        # HuggingFace repo with your checkpoint or adapter. Private while you work;
-                        # make it public for your final submission.
-  recipe: ""            # path of the Halo config you trained with
-  command: ""           # the training command you ran. Its seed goes in result.seed.
-  dataset: ""           # where your FULL training dataset is, on HuggingFace
-  dataset_code: ""      # path of the code that generated it
-  generated_with: []    # models that generated the data, each as "<service>: <model>"
-  eval_command: ""      # ONE command that scores a model. We run it on the base model and on yours, 3 seeds.
-  eval_data: ""         # where your eval data is. Scores for the base model and yours go in result.baseline/.value
+  checkpoint: "https://huggingface.co/vsourirajan03/gemma-4-26B-A4B-it-halo-mixrl"
+  recipe: "examples/grpo/environmental/gemma4/vllm/gemma4-26b-a4b-mixture-grpo.yaml"
+  command: "Two 8xH100 nodes, both in the Halo training image (the server node builds vLLM 0.32.0 in a venv at start). Server node: NODE_RANK=1 SERVER_ADDR=<server node address> bash competition/train_mixrl.sh; training node: NODE_RANK=0 SERVER_ADDR=<server node address> bash competition/train_mixrl.sh"
+  dataset: "https://huggingface.co/datasets/vsourirajan03/halo-mixrl-litmus-drug-discovery"
+  dataset_code: "scripts/environments/preparation/build_mixrl_dataset.py"
+  generated_with:
+    - "Nebius Token Factory: openai/gpt-oss-120b"
+  eval_command: "VLLM_SERVER_URL=http://localhost:8000/v1 PYTHONPATH=. python3 scripts/environments/inference/eval_fullsuite.py --dataset vsourirajan03/halo-mixrl-litmus-drug-discovery --dataset_config test --split test --model policy --base_model <model> --seeds 42 43 44 --output_dir /tmp/mixrl-eval"
+  eval_data: "https://huggingface.co/datasets/vsourirajan03/halo-mixrl-litmus-drug-discovery (config: test, split: test)"
   post: ""              # FOR YOUR FINAL SUBMISSION: address of your post on X (https://x.com/<you>/status/<number>)
                         # about what you fine-tuned with Halo, with a link to your writeup
 
@@ -120,8 +124,8 @@ finetune:
 # Every platform you list must also be in the "Platforms used" section of your writeup: what ran where, how
 # much, and why. A platform you don't disclose there can't count toward its partner's track.
 partner:
-  used: ""          # which partner platforms you used, and for what
-  url: ""           # where to look at what you built, for example a demo
+  used: "Nebius Token Factory (openai/gpt-oss-120b for guarded persona rewriting of drug-discovery prompts; frontier baseline evaluations); Modal (CPU dataset validation under hopper-1.3.0 and 1-node 4x H100 evaluation verification)."
+  url: ""
   video: ""
 
 # ------------------------------------------------------------------------------------------------------------
@@ -148,12 +152,17 @@ final_review: false
 #   3. Upload the archive to a Hugging Face repository, public by your final submission, and list its
 #      https://huggingface.co/ address here. An archive under 10 MB can be committed instead: list its path,
 #      for example trajectories.tar.gz.
-trajectories: []
+trajectories:
+  - "trajectories.tar.gz"
 builds_on:          # anyone else's published work you reused. You only get credit for what you add on top.
   - "Avalon M1: the CEO/specialist agent-organization harness (plan mode, hiring, channels, reports, shared archive) that RLCR trains"
   - "RLCR, reinforcement learning from collective rewards (arXiv:2611.32539): one organization-level reward and advantage for every agent's turn, the derived-latency deadline and its horizon curriculum, PLR task sampling; builds on Avalon M1"
   - "An existing Halo port of RLCR, environment_type: organization and task_sampling: plr, replayed unchanged as this submission's first four commits"
-  - "NVIDIA NeMo Gym: the litmus_agent environment's grader (ported as halo/environments/tasks/litmus_grader.py, the litmus environment the organization plays) and the nvidia/Nemotron-RL-litmus-bench-v0.1 dataset (train/test splits)"
+  - "NVIDIA NeMo Gym: the litmus_agent environment's grader (ported as halo/environments/tasks/litmus_grader.py, the litmus environment the organization plays) and the nvidia/Nemotron-RL-litmus-bench-v0.1 and v0.2 datasets (train/test splits)"
+  - "NVIDIA Nemotron-3-Ultra RLVR rows (anchor retention tasks: math, science MC, instruction following, JSON schema)"
+  - "DrugDiscoveryBench and SMDD-Bench: task-axis inspiration for the five closed-world drug-discovery workbench families"
+  - "ChEMBL (antoinebcx/smiles-molecules-chembl) and RDKit: real drug-like SMILES, 2D molecular descriptors, functional-group flags, and Bemis-Murcko scaffolds"
+  - "CISPO (MiniMax-M1 technical report): clipped importance-sampling policy optimization objective"
   - "R3, Rollout Routing Replay (Stabilizing MoE Reinforcement Learning by Aligning Training and Inference Routers): replaying the rollout engine's routed experts in the trainer; this work extends it to Gemma 4's sibling router on vLLM"
   - "Score centering, arXiv:2609.20807 (https://arxiv.org/abs/2609.20807), Appendix A: centering each token's score over the sampler's top-K candidates; this work serves the candidates from vLLM"
   - "Beam technical report (Reflection AI): a linear token cost on final-answer length alongside an effort-scaled reasoning budget, which the reasoning-length cost arm follows for efficient reasoning"
@@ -164,11 +173,14 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
-artifacts: []       # paths with logs, traces or profiles
-agents: [{name: "Antigravity", model: "Gemini 4 Hydrogen"}, {name: "Antigravity", model: "Gemini 4 Neon"}]          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: ""           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
+artifacts:
+  - "competition/artifacts/summary_mean3.json"
+agents: [{name: "Antigravity", model: "Gemini 4 Neon"}]          # coding agents used: - {name: "Claude Code", model: "..."}
+notes: "Eval: serve the model first in the vLLM image (public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0) with `bash scripts/environments/inference/serve_vllm_eval.sh <model> 8000` (launches DATA_PARALLEL=4, TP=1, SERVED_NAME=policy, MAX_MODEL_LEN=65536, --moe-backend triton, --return-tokens-as-token-ids, --reasoning-parser gemma4, --tool-call-parser gemma4, with docker/vllm/runtime_patches on PYTHONPATH), then run eval_command in the Halo image with <model> set to google/gemma-4-26B-A4B-it (base) or vsourirajan03/gemma-4-26B-A4B-it-halo-mixrl (trained). Training: requires HF_TOKEN with access to gated google/gemma-4-26B-A4B-it, TCP reachability from trainer to server (ports 8000-8007 and NCCL ports), and ~70 GB free disk per node plus ~50 GB per saved checkpoint."
+limitations: "Training requires two 8-GPU nodes (one 8-GPU server node running 8 single-GPU vLLM replicas and one 8-GPU EP8 training node). Multi-turn drug-discovery tasks are closed-world in-process proxy benchmarks over real ChEMBL SMILES and RDKit descriptors with synthetic assay panels rather than wet-lab or external database execution."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
-extra: {model: "google/gemma-4-26B-A4B-it"}           # for example {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-sft-ep8"}
+extra:
+  model: "google/gemma-4-26B-A4B-it"
+  serve_command: "bash scripts/environments/inference/serve_vllm_eval.sh <model> 8000"
