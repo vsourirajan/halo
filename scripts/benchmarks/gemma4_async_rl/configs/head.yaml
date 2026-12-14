@@ -1,0 +1,67 @@
+# Async GRPO on Gemma 4 26B-A4B, this checkout's side of sweep.sh: base.yaml with one vLLM TP4 server on GPUs 4-7
+# and two rounds of rollouts in flight. sweep.sh fills in @MODEL@ and @PROMPTS@ and sets rollout_max_tokens,
+# max_steps and the micro-batch per point.
+model_name_or_path: "@MODEL@"
+attn_implementation: sdpa
+moe_balancing: none
+
+expert_parallel_size: 4
+fsdp_reshard_after_forward: false
+ep_buffer_backend: legacy
+use_peft: false
+
+environment_type: react_math
+max_turns: 1
+rewards:
+- source: environment
+
+rollout_actor_budget: 64
+max_concurrent_rollouts: 64
+rollout_server_configs:
+- url: "http://127.0.0.1:8000"
+  group_port: 51216
+rollout_connection_timeout: 180.0
+request_timeout: 600.0
+max_retries: 1
+episode_timeout: 900
+rollout_temperature: 1.0
+rollout_top_p: 1.0
+rollout_max_tokens: 512
+enable_prefetch: true
+prefetch_depth: 2
+
+dataset:
+- "@PROMPTS@"
+prompt_field: prompt
+answer_field: solution
+test_size: 0.01
+max_prompt_length: 1024
+
+num_generations: 8
+use_chunked_grpo_logprobs: true
+loss_type: dapo
+beta: 0.0
+num_iterations: 1
+epsilon: 0.2
+scale_rewards: batch
+
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 8
+learning_rate: 2.0e-07
+gradient_checkpointing_kwargs:
+  use_reentrant: true
+fp32_grad_reduce: true
+
+max_steps: 10
+lr_scheduler_type: constant
+warmup_steps: 0
+seed: 42
+data_seed: 42
+eval_strategy: "no"
+eval_on_start: false
+save_strategy: "no"
+logging_steps: 1
+logging_first_step: true
+report_to: [tensorboard]
+log_phase_times: true
+vllm_importance_sampling_correction: true

@@ -37,6 +37,10 @@ THIRD_PARTY_ROWS = {
         "read by PyTorch's CUDA caching allocator; the row exists because the dense examples launch with "
         "expandable segments and EP runs leave them off"
     ),
+    "HALO_VLLM_LAYERWISE_IN_PLACE": (
+        "read on the vLLM server by docker/vllm/runtime_patches/halo_runtime_layerwise_in_place.py, which runs in the "
+        "server's interpreter rather than under halo/ or scripts/"
+    ),
 }
 
 _ENV_NAME = re.compile(r"^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$")
