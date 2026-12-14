@@ -3,7 +3,7 @@
 #
 # Usage: BENCH_ROOT=<large dir> [POINTS="1024x32 ..."] [RUNNER=docker|direct] bash scripts/benchmarks/gemma4_async_rl/sweep.sh
 #   POINTS     <generated tokens>x<rollouts per step>, default 1k, 2k and 4k tokens at 32 and 64 rollouts.
-#   RUNNER     docker (default): the whole sweep inside $HALO_IMAGE. direct: the current environment is that image.
+#   RUNNER     docker or direct; default auto-detects (direct inside a container or without docker, else docker).
 #   BASE_TREE  a checkout of base_commit; default: exported from this clone's history.
 #   MODEL_DIR  a local snapshot of the model at prepare.py's revision; default: downloaded under BENCH_ROOT.
 #
@@ -16,7 +16,9 @@ set -uo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 HEAD_TREE=$(cd "$HERE/../../.." && pwd)
 : "${BENCH_ROOT:?set BENCH_ROOT to a directory on a large disk}"
-RUNNER=${RUNNER:-docker}
+if [ -z "${RUNNER:-}" ]; then
+  if [ -f /.dockerenv ] || ! command -v docker > /dev/null 2>&1; then RUNNER=direct; else RUNNER=docker; fi
+fi
 HALO_IMAGE=${HALO_IMAGE:-public.ecr.aws/whitecircle/halo:hopper-1.3.0}
 POINTS=${POINTS:-1024x32 1024x64 2048x32 2048x64 4096x32 4096x64}
 BASE_COMMIT=$(sed -nE 's/^base_commit: "([0-9a-f]{40})".*/\1/p' "$HEAD_TREE/competition/submission.yaml")

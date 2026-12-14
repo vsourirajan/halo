@@ -37,7 +37,7 @@ BENCH_ROOT=/tmp/opt-gemma-bench POINTS=1024x32 bash scripts/benchmarks/gemma4_as
 ```
 
 - Hardware: 8× H100 (single node; GPUs 0–3 EP4 trainer, GPUs 4–7 vLLM 0.32.0)
-- Runtime: about 25 minutes for `POINTS=1024x32` plus the ~50 GB model download. Omit `POINTS` to run all six points (`1024/2048/4096 × 32/64`), and set `RUNNER=direct` when already inside `public.ecr.aws/whitecircle/halo:hopper-1.3.0`. Output table is written to `$BENCH_ROOT/sweeps/<UTC>/summary.md`.
+- Runtime: about 25 minutes for `POINTS=1024x32` plus the ~50 GB model download. Omit `POINTS` to run all six points (`1024/2048/4096 × 32/64`). `sweep.sh` auto-detects `RUNNER=direct` inside `public.ecr.aws/whitecircle/halo:hopper-1.3.0` and `RUNNER=docker` on a host. Output table is written to `$BENCH_ROOT/sweeps/<UTC>/summary.md`.
 
 ## What it builds on
 
